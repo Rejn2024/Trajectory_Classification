@@ -23,6 +23,19 @@ flights run for at most 300 seconds and stop when either aircraft is eliminated.
 Outputs use four-digit sequential IDs and the notebook enforces a Windows-safe
 absolute-path budget.
 
+Prepare a completed notebook-32 corpus with
+[33: joint relative-motion and hierarchical-skill preparation](33_prepare_joint_relative_motion_skill_forecasting.ipynb).
+Notebook 33 preserves each 114-channel radar-aware policy frame and adds the
+observer's causally held current-skill one-hot. At exact +1/+2/+5-second horizons
+it aligns physical opponent-relative position/velocity targets and
+constant-relative-velocity residuals with the opponent's future skill, skill
+family, conditional left/right direction, and frozen intent group. Both views of
+a physical flight remain in one 40/30/30 partition; training histories are
+non-overlapping across views, while test and validation use dense one-second
+origins. Splits retain initial-range coverage and balance motion and skill support.
+The resulting hash-pinned data contract is intended for a later shared HGT with
+horizon-specific causal TCNs and hierarchical skill/intent heads.
+
 For joint skill and offensive/defensive/context-dependent intent forecasting, run
 [26: prepare intent supervision](26_prepare_skill_intent_target_relative_missile_nn_duel_skill_forecasting.ipynb),
 then [27: train one HGT network](27_skill_intent_target_relative_missile_hgt_nn_duel_skill_forecasting.ipynb).
