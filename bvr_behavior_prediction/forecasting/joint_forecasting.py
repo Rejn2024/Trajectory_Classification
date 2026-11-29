@@ -84,6 +84,31 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def wait_for_path(path, recheck_seconds=60.0, timeout_seconds=24 * 60 * 60):
+    """Poll for a path at a fixed interval, failing after a monotonic timeout."""
+    path = Path(path)
+    for name, value in (
+        ("recheck_seconds", recheck_seconds),
+        ("timeout_seconds", timeout_seconds),
+    ):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not np.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError(f"{name} must be finite and positive")
+    started = time.monotonic()
+    while not path.exists():
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout_seconds:
+            raise FileNotFoundError(
+                f"Path did not appear within {timeout_seconds:g} seconds: {path}"
+            )
+        time.sleep(min(recheck_seconds, timeout_seconds - elapsed))
+    return path
+
+
 def _expected_digest(manifest, relative):
     stored = manifest.get("files", {}).get(relative)
     return stored.get("sha256") if isinstance(stored, dict) else stored

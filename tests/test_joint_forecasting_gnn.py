@@ -159,6 +159,29 @@ def test_joint_training_selects_reloads_and_reports_validation(prepared_data, tm
     )
 
 
+def test_dataset_receipt_wait_rechecks_and_has_a_hard_timeout(tmp_path, monkeypatch):
+    receipt = tmp_path / "latest_dataset.json"
+    waits = []
+
+    def create_receipt_after_wait(seconds):
+        waits.append(seconds)
+        receipt.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(joint.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(joint.time, "sleep", create_receipt_after_wait)
+    assert joint.wait_for_path(receipt, recheck_seconds=60, timeout_seconds=24 * 60 * 60) == receipt
+    assert waits == [60]
+
+    receipt.unlink()
+    ticks = iter((0.0, 0.0, 24 * 60 * 60))
+    waits.clear()
+    monkeypatch.setattr(joint.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(joint.time, "sleep", waits.append)
+    with pytest.raises(FileNotFoundError, match="86400 seconds"):
+        joint.wait_for_path(receipt, recheck_seconds=60, timeout_seconds=24 * 60 * 60)
+    assert waits == [60]
+
+
 def test_notebook_34_is_clean_compiles_and_documents_joint_selection():
     path = ROOT / "notebooks/34_train_joint_motion_skill_hgt_horizon_tcn.ipynb"
     notebook = json.loads(path.read_text(encoding="utf-8"))
@@ -168,6 +191,9 @@ def test_notebook_34_is_clean_compiles_and_documents_joint_selection():
     assert "default_training_config" in source and "train_model" in source
     assert "final_evaluation" in source and "MODEL_CONTRACT" in source
     assert "BVR_JOINT_FORECAST_DATA" in source
+    assert "BVR_JOINT_FORECAST_RECEIPT_RECHECK_SECONDS" in source
+    assert "BVR_JOINT_FORECAST_RECEIPT_TIMEOUT_HOURS" in source
+    assert "wait_for_path" in source
     markdown = "\n".join(
         "".join(cell.get("source", []))
         for cell in notebook["cells"]

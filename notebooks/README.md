@@ -47,6 +47,10 @@ combination of test normalized motion RMSE and exact-skill NLL; validation is
 accessed only after selection. Training-only family/handedness weights, complete
 restart state, model/data/source hashes, final physical-unit motion reports, and
 exact/hierarchical skill reports are retained with the run.
+If notebook 33 is still finishing, notebook 34 checks for its dataset receipt
+every 60 seconds for up to 24 hours instead of failing immediately. Override
+those defaults with `BVR_JOINT_FORECAST_RECEIPT_RECHECK_SECONDS` and
+`BVR_JOINT_FORECAST_RECEIPT_TIMEOUT_HOURS`.
 
 For joint skill and offensive/defensive/context-dependent intent forecasting, run
 [26: prepare intent supervision](26_prepare_skill_intent_target_relative_missile_nn_duel_skill_forecasting.ipynb),
