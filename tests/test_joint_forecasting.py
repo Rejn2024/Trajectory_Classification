@@ -204,6 +204,23 @@ def test_exact_motion_opponent_skill_and_causal_observer_skill():
     )
 
 
+def test_skill_targets_support_pandas_copy_on_write():
+    classes = joint.catalogue(ROOT)
+    _, tracks = _perspective("episode", "A01")
+    opponent = _decisions("episode", "B01", classes, offset=2)
+
+    if int(pd.__version__.partition(".")[0]) < 3:
+        with pd.option_context("mode.copy_on_write", True):
+            targets = joint._aligned_targets(tracks, opponent, classes)
+    else:
+        targets = joint._aligned_targets(tracks, opponent, classes)
+    _, _, _, valid, _, skill = targets
+
+    assert skill.flags.writeable
+    assert (~valid).any()
+    assert np.all(skill[~valid] == -1)
+
+
 def test_prepare_grouped_joint_dataset_and_reload(tmp_path):
     corpus = _corpus(tmp_path)
     assert joint.discover_corpus(ROOT, corpus.parent) == corpus

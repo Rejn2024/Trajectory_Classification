@@ -429,7 +429,7 @@ def _aligned_targets(tracks, opponent_decisions, classes):
     by_step = pd.Series(labels, index=opponent_decisions.step.to_numpy(dtype=np.int64))
     skill_targets = (
         by_step.reindex(future.reshape(-1), fill_value=-1)
-        .to_numpy(dtype=np.int64)
+        .to_numpy(dtype=np.int64, copy=True)
         .reshape(len(ends), len(HORIZONS))
     )
     skill_targets[~motion_valid] = -1
