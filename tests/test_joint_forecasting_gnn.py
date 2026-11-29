@@ -1,0 +1,183 @@
+"""Joint HGT/horizon-TCN architecture, training lifecycle, and notebook 34."""
+
+import ast
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+
+from bvr_behavior_prediction.forecasting import joint_forecasting as joint
+from bvr_behavior_prediction.forecasting import joint_forecasting_gnn as gnn
+from tests.test_joint_forecasting import ROOT, _corpus
+
+
+@pytest.fixture(autouse=True)
+def cpu_threads():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(previous)
+
+
+@pytest.fixture(scope="module")
+def prepared_data(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("joint-hgt-tcn")
+    corpus = _corpus(directory)
+    prepared = directory / "prepared"
+    joint.prepare_dataset(ROOT, prepared, corpus)
+    return joint.JointForecastData(prepared)
+
+
+def small_config(**overrides):
+    config = gnn.default_training_config()
+    config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        epochs=1,
+        batch_size=16,
+        evaluation_batch_size=32,
+        precision="fp32",
+        cpu_threads=1,
+        early_stopping_min_epochs=1,
+        early_stopping_patience=1,
+    )
+    config.update(overrides)
+    return config
+
+
+def test_joint_hgt_has_three_independent_causal_tcns_and_all_task_heads(prepared_data):
+    data = prepared_data
+    config = small_config()
+    model = gnn.make_model(config, data)
+    assert len(model.sections) == len(joint.HORIZONS) == 3
+    assert len({id(section.temporal) for section in model.sections}) == 3
+    assert all(
+        section.temporal.receptive_field >= joint.HISTORY_STEPS for section in model.sections
+    )
+    assert model.observer[0].in_features == 35 + len(data.classes)
+    assert model.input_features == joint.POLICY_FEATURES + len(data.classes)
+
+    batch = data.batch(data.indices["train"])
+    outputs = model(batch["inputs"])
+    assert outputs["motion"].shape == (len(batch["inputs"]), 3, 6)
+    assert outputs["family_logits"].shape == (
+        len(batch["inputs"]),
+        3,
+        len(data.family_classes),
+    )
+    assert outputs["direction_logits"].shape == (
+        len(batch["inputs"]),
+        3,
+        len(data.manifest["skill_hierarchy"]["paired_families"]),
+        2,
+    )
+    assert outputs["intent_logits"].shape == (len(batch["inputs"]), 3, 3)
+    assert outputs["skill_log_probs"].shape == (len(batch["inputs"]), 3, len(data.classes))
+    torch.testing.assert_close(
+        outputs["skill_log_probs"].exp().sum(-1),
+        torch.ones(len(batch["inputs"]), 3),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+    class_state = gnn.fit_class_weighting(data, config)
+    hand_state = gnn.fit_handedness_weighting(data, config)
+    mapping = gnn.hierarchy_mapping_tensors(data.manifest["skill_hierarchy"], "cpu")
+    losses = gnn.joint_data_loss(
+        outputs,
+        batch,
+        config,
+        mapping,
+        gnn._class_weight_tensor(class_state, "cpu"),
+        gnn._handedness_weight_tensor(hand_state, "cpu"),
+    )
+    losses["total"].backward()
+    for section in model.sections:
+        assert section.motion_head[-1].weight.grad.abs().sum() > 0
+        assert section.family_head[-1].weight.grad.abs().sum() > 0
+        assert section.intent_head[-1].weight.grad.abs().sum() > 0
+        assert section.temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
+    assert any(section.direction_head[-1].weight.grad.abs().sum() > 0 for section in model.sections)
+    assert model.observer[0].weight.grad.abs().sum() > 0
+    # Fixture missile slots are empty, so each active relation family has one edge:
+    # its attention score is softmax-invariant, while its geometry message still trains.
+    assert model.messages[0].edge_message.weight.grad.abs().sum() > 0
+
+
+def test_joint_training_selects_reloads_and_reports_validation(prepared_data, tmp_path):
+    data = prepared_data
+    config = small_config()
+    run = tmp_path / "run"
+    history = gnn.train_model(data, run, config, device="cpu")
+    assert len(history) == 1
+    assert history.loc[0, "test_selection_score"] == pytest.approx(
+        (
+            history.loc[0, "test_mean_normalized_motion_rmse"]
+            + history.loc[0, "test_mean_exact_skill_nll"] / np.log(len(data.classes))
+        )
+        / 2
+    )
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["model_contract"] == gnn.MODEL_CONTRACT
+    assert metadata["architecture"] == gnn.ARCHITECTURE
+    assert metadata["validation_policy"].startswith("Validation evaluated only")
+    assert metadata["class_weighting"]["mode"] == "family_sqrt_inverse"
+    assert metadata["handedness_weighting"]["mode"] == "sqrt_inverse"
+    assert (run / "best.pt").is_file() and (run / "last.pt").is_file()
+
+    results = gnn.final_evaluation(data, run, device="cpu", batch_size=32)
+    assert set(results) == {"motion", "skill", "per_class"}
+    assert len(results["motion"]) == len(results["skill"]) == 9
+    assert set(results["motion"].split) == set(joint.SPLITS)
+    assert set(results["skill"].split) == set(joint.SPLITS)
+    assert joint.read_json(run / "selection.json")["validation_accessed_after_selection"]
+    for split in joint.SPLITS:
+        with np.load(run / f"predictions_{split}.npz") as predictions:
+            assert predictions["motion_prediction"].shape[1:] == (3, 6)
+            assert predictions["skill_probabilities"].shape[1:] == (3, len(data.classes))
+            np.testing.assert_allclose(predictions["skill_probabilities"].sum(-1), 1, atol=2e-6)
+
+    model, checkpoint = gnn.load_selected_model(data, run)
+    ids = data.indices["validation"]
+    with torch.inference_mode(), np.load(run / "predictions_validation.npz") as predictions:
+        restored = model(data.batch(ids)["inputs"])
+        np.testing.assert_allclose(
+            restored["skill_log_probs"].exp().numpy(),
+            predictions["skill_probabilities"],
+            atol=2e-6,
+        )
+    assert checkpoint["best_epoch"] == 1
+    pd.testing.assert_frame_equal(
+        gnn.final_evaluation(data, run)["skill"],
+        pd.read_csv(run / "final_skill_metrics.csv"),
+    )
+
+
+def test_notebook_34_is_clean_compiles_and_documents_joint_selection():
+    path = ROOT / "notebooks/34_train_joint_motion_skill_hgt_horizon_tcn.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = "\n".join(
+        "".join(cell.get("source", [])) for cell in notebook["cells"] if cell["cell_type"] == "code"
+    )
+    assert "default_training_config" in source and "train_model" in source
+    assert "final_evaluation" in source and "MODEL_CONTRACT" in source
+    assert "BVR_JOINT_FORECAST_DATA" in source
+    markdown = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "markdown"
+    )
+    assert "three independent" in markdown
+    assert "exact-skill NLL" in markdown
+    assert "Validation remains unopened" in markdown
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            ast.parse("".join(cell["source"]))
+            assert cell["execution_count"] is None
+            assert not cell["outputs"]

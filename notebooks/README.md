@@ -36,6 +36,18 @@ origins. Splits retain initial-range coverage and balance motion and skill suppo
 The resulting hash-pinned data contract is intended for a later shared HGT with
 horizon-specific causal TCNs and hierarchical skill/intent heads.
 
+Train that joint network with
+[34: joint motion/skill HGT horizon-TCN](34_train_joint_motion_skill_hgt_horizon_tcn.ipynb).
+It follows notebook 36's shared HGT-v2 plus three independent causal-TCN design,
+with one section for each +1/+2/+5-second horizon. Every section predicts a
+scaled relative-motion residual and notebook 28-style skill family, conditional
+left/right direction, and intent. Motion and hierarchical-skill objectives train
+together. The selected checkpoint minimizes an equal-weight dimensionless
+combination of test normalized motion RMSE and exact-skill NLL; validation is
+accessed only after selection. Training-only family/handedness weights, complete
+restart state, model/data/source hashes, final physical-unit motion reports, and
+exact/hierarchical skill reports are retained with the run.
+
 For joint skill and offensive/defensive/context-dependent intent forecasting, run
 [26: prepare intent supervision](26_prepare_skill_intent_target_relative_missile_nn_duel_skill_forecasting.ipynb),
 then [27: train one HGT network](27_skill_intent_target_relative_missile_hgt_nn_duel_skill_forecasting.ipynb).
