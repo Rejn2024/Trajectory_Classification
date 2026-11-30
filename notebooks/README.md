@@ -52,6 +52,14 @@ every 60 seconds for up to 24 hours instead of failing immediately. Override
 those defaults with `BVR_JOINT_FORECAST_RECEIPT_RECHECK_SECONDS` and
 `BVR_JOINT_FORECAST_RECEIPT_TIMEOUT_HOURS`.
 
+Use
+[35: separate trajectory/skill horizon TCNs](35_train_joint_motion_skill_separate_horizon_tcns.ipynb)
+to train the same targets and objective with task-specific temporal processing.
+The HGT-v2 frame encoder is still shared, but every forecast horizon has one
+trajectory TCN and one skill/intent TCN: three horizons times two tasks gives six
+independent causal TCNs. Its run directory and model contract are separate from
+notebook 34 so the two temporal-sharing designs can be compared directly.
+
 For joint skill and offensive/defensive/context-dependent intent forecasting, run
 [26: prepare intent supervision](26_prepare_skill_intent_target_relative_missile_nn_duel_skill_forecasting.ipynb),
 then [27: train one HGT network](27_skill_intent_target_relative_missile_hgt_nn_duel_skill_forecasting.ipynb).

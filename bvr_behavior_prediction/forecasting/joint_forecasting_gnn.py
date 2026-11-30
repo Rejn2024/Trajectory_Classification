@@ -40,12 +40,20 @@ from .joint_forecasting import (
 
 MODEL_CONTRACT = "joint-motion-skill-hgt-v2-horizon-tcn-v1"
 ARCHITECTURE = "hgt_v2_horizon_tcn_joint_motion_skill"
+SEPARATE_TCN_MODEL_CONTRACT = "joint-motion-skill-hgt-v2-separate-horizon-tcn-v1"
+SEPARATE_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill"
+MODEL_CONTRACTS = {
+    ARCHITECTURE: MODEL_CONTRACT,
+    SEPARATE_TCN_ARCHITECTURE: SEPARATE_TCN_MODEL_CONTRACT,
+}
 
 
-def default_training_config():
+def default_training_config(architecture=ARCHITECTURE):
     """Return notebook-36-style defaults plus notebook-28 skill objectives."""
+    if architecture not in MODEL_CONTRACTS:
+        raise ValueError(f"Unknown joint forecasting architecture: {architecture}")
     return {
-        "architecture": ARCHITECTURE,
+        "architecture": architecture,
         "seed": 42,
         "width": 96,
         "graph_width": 64,
@@ -564,9 +572,127 @@ class JointForecastHGTHorizonTCN(_JointFrameHGT):
         return result
 
 
+class _MotionTemporalSection(nn.Module):
+    """One horizon's trajectory-only causal TCN and residual head."""
+
+    def __init__(self, width, kernel_size, dilations, dropout):
+        super().__init__()
+        self.temporal = _history_tcn(width, kernel_size, dilations, dropout)
+        self.norm = nn.LayerNorm(width)
+        self.motion_head = _prediction_head(width, len(MOTION_TARGET_FIELDS), dropout)
+
+    def forward(self, frames):
+        return self.motion_head(self.norm(self.temporal(frames)[:, -1]))
+
+
+class _SkillTemporalSection(nn.Module):
+    """One horizon's skill-only causal TCN and hierarchy/intent heads."""
+
+    def __init__(
+        self,
+        width,
+        kernel_size,
+        dilations,
+        dropout,
+        num_families,
+        num_pairs,
+        num_intents,
+    ):
+        super().__init__()
+        self.temporal = _history_tcn(width, kernel_size, dilations, dropout)
+        self.norm = nn.LayerNorm(width)
+        self.family_head = _prediction_head(width, num_families, dropout)
+        self.direction_head = _prediction_head(width, num_pairs * 2, dropout)
+        self.intent_head = _prediction_head(width, num_intents, dropout)
+        self.num_pairs = num_pairs
+
+    def forward(self, frames):
+        shared = self.norm(self.temporal(frames)[:, -1])
+        return {
+            "family_logits": self.family_head(shared),
+            "direction_logits": self.direction_head(shared).reshape(-1, self.num_pairs, 2),
+            "intent_logits": self.intent_head(shared),
+        }
+
+
+class JointForecastHGTSeparateHorizonTCN(_JointFrameHGT):
+    """Shared frame HGT with separate motion and skill TCNs at every horizon."""
+
+    def __init__(
+        self,
+        *,
+        num_classes,
+        skill_hierarchy,
+        num_intents=3,
+        width=96,
+        tcn_kernel_size=3,
+        tcn_dilations=(1, 2, 4, 8),
+        dropout=0.25,
+        **graph_options,
+    ):
+        JointForecastHGTHorizonTCN._validate_hierarchy(num_classes, skill_hierarchy)
+        super().__init__(num_classes=num_classes, width=width, dropout=dropout, **graph_options)
+        self.skill_hierarchy = skill_hierarchy
+        num_families = len(skill_hierarchy["families"])
+        num_pairs = len(skill_hierarchy["paired_families"])
+        self.motion_sections = nn.ModuleList(
+            [
+                _MotionTemporalSection(width, tcn_kernel_size, tcn_dilations, dropout)
+                for _ in HORIZONS
+            ]
+        )
+        self.skill_sections = nn.ModuleList(
+            [
+                _SkillTemporalSection(
+                    width,
+                    tcn_kernel_size,
+                    tcn_dilations,
+                    dropout,
+                    num_families,
+                    num_pairs,
+                    num_intents,
+                )
+                for _ in HORIZONS
+            ]
+        )
+        self.register_buffer(
+            "skill_to_family",
+            torch.tensor(skill_hierarchy["skill_to_family"], dtype=torch.long),
+        )
+        self.register_buffer(
+            "skill_to_pair",
+            torch.tensor(skill_hierarchy["skill_to_pair"], dtype=torch.long),
+        )
+        self.register_buffer(
+            "skill_to_direction",
+            torch.tensor(skill_hierarchy["skill_to_direction"], dtype=torch.long),
+        )
+
+    def compose_skill_log_probabilities(self, family_logits, direction_logits):
+        return JointForecastHGTHorizonTCN.compose_skill_log_probabilities(
+            self, family_logits, direction_logits
+        )
+
+    def forward(self, windows):
+        frames = self.encode_frames(windows)
+        motion = torch.stack([section(frames) for section in self.motion_sections], dim=1)
+        skill_outputs = [section(frames) for section in self.skill_sections]
+        result = {
+            "motion": motion,
+            **{
+                key: torch.stack([output[key] for output in skill_outputs], dim=1)
+                for key in ("family_logits", "direction_logits", "intent_logits")
+            },
+        }
+        result["skill_log_probs"] = self.compose_skill_log_probabilities(
+            result["family_logits"], result["direction_logits"]
+        )
+        return result
+
+
 def model_configuration(config):
-    if config.get("architecture") != ARCHITECTURE:
-        raise ValueError(f"architecture must be {ARCHITECTURE}")
+    if config.get("architecture") not in MODEL_CONTRACTS:
+        raise ValueError(f"Unknown joint forecasting architecture: {config.get('architecture')}")
     keys = (
         "width",
         "graph_width",
@@ -587,8 +713,13 @@ def model_configuration(config):
 def make_model(config, data):
     if not isinstance(data, JointForecastData):
         raise TypeError("Expected notebook-33 joint forecasting data")
-    return JointForecastHGTHorizonTCN(
-        **model_configuration(config),
+    options = model_configuration(config)
+    model_type = {
+        ARCHITECTURE: JointForecastHGTHorizonTCN,
+        SEPARATE_TCN_ARCHITECTURE: JointForecastHGTSeparateHorizonTCN,
+    }[config["architecture"]]
+    return model_type(
+        **options,
         num_classes=len(data.classes),
         num_intents=len(data.intent_classes),
         skill_hierarchy=data.manifest["skill_hierarchy"],
@@ -1374,8 +1505,8 @@ def _atomic_checkpoint(path, payload):
 
 
 def _validate_training_config(config):
-    if config.get("architecture") != ARCHITECTURE:
-        raise ValueError(f"architecture must be {ARCHITECTURE}")
+    if config.get("architecture") not in MODEL_CONTRACTS:
+        raise ValueError(f"Unknown joint forecasting architecture: {config.get('architecture')}")
     integer_fields = (
         "seed",
         "epochs",
@@ -1453,7 +1584,7 @@ def _checkpoint_payload(
     handedness_weight_state,
 ):
     return {
-        "model_contract": MODEL_CONTRACT,
+        "model_contract": run["model_contract"],
         "model_state": model.state_dict(),
         "model_config": model_configuration(config),
         "optimizer_state": optimizer.state_dict(),
@@ -1487,7 +1618,9 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
     """Fit the joint network, selecting on test motion RMSE and exact skill NLL."""
     if not isinstance(data, JointForecastData) or data.manifest["data_contract"] != DATA_CONTRACT:
         raise ValueError("Expected notebook-33 joint forecasting data")
-    config = {**default_training_config(), **(config or {})}
+    overrides = config or {}
+    architecture = overrides.get("architecture", ARCHITECTURE)
+    config = {**default_training_config(architecture), **overrides}
     config["tcn_dilations"] = list(config["tcn_dilations"])
     _validate_training_config(config)
     output = Path(output).expanduser().resolve()
@@ -1526,8 +1659,8 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
     source_path = Path(__file__)
     hgt_path = source_path.parents[1] / "enemy_missile_models.py"
     run = {
-        "model_contract": MODEL_CONTRACT,
-        "architecture": ARCHITECTURE,
+        "model_contract": MODEL_CONTRACTS[architecture],
+        "architecture": architecture,
         "model": model_configuration(config),
         "training": config,
         "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
@@ -1781,16 +1914,15 @@ def load_selected_model(data, run, device="cpu"):
     run = Path(run).expanduser().resolve()
     device = torch.device(device)
     metadata = read_json(run / "run.json")
-    if (
-        metadata.get("model_contract") != MODEL_CONTRACT
-        or metadata.get("architecture") != ARCHITECTURE
-    ):
+    architecture = metadata.get("architecture")
+    contract = MODEL_CONTRACTS.get(architecture)
+    if contract is None or metadata.get("model_contract") != contract:
         raise ValueError("Unsupported joint motion/skill HGT horizon-TCN run")
     if metadata["data_manifest_sha256"] != sha256(data.directory / "manifest.json"):
         raise ValueError("Run and prepared dataset differ")
     checkpoint = torch.load(run / "best.pt", map_location=device, weights_only=False)
     if (
-        checkpoint.get("model_contract") != MODEL_CONTRACT
+        checkpoint.get("model_contract") != contract
         or checkpoint.get("data_manifest_sha256") != metadata["data_manifest_sha256"]
         or checkpoint.get("feature_names") != data.manifest["features"]
         or checkpoint.get("skill_hierarchy") != data.manifest["skill_hierarchy"]
@@ -1809,9 +1941,12 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     metadata = read_json(run / "run.json")
-    if metadata.get("model_contract") != MODEL_CONTRACT or metadata.get(
-        "data_manifest_sha256"
-    ) != sha256(data.directory / "manifest.json"):
+    contract = MODEL_CONTRACTS.get(metadata.get("architecture"))
+    if (
+        contract is None
+        or metadata.get("model_contract") != contract
+        or metadata.get("data_manifest_sha256") != sha256(data.directory / "manifest.json")
+    ):
         raise ValueError("Run contract or prepared dataset differs")
     required = [
         run / "final_motion_metrics.csv",

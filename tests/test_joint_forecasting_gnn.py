@@ -1,4 +1,4 @@
-"""Joint HGT/horizon-TCN architecture, training lifecycle, and notebook 34."""
+"""Joint HGT/horizon-TCN architectures, training lifecycle, and notebooks."""
 
 import ast
 import json
@@ -31,7 +31,8 @@ def prepared_data(tmp_path_factory):
 
 
 def small_config(**overrides):
-    config = gnn.default_training_config()
+    architecture = overrides.pop("architecture", gnn.ARCHITECTURE)
+    config = gnn.default_training_config(architecture)
     config.update(
         width=12,
         graph_width=8,
@@ -110,6 +111,67 @@ def test_joint_hgt_has_three_independent_causal_tcns_and_all_task_heads(prepared
     assert model.messages[0].edge_message.weight.grad.abs().sum() > 0
 
 
+def test_six_tcn_model_separates_motion_and_skill_temporal_gradients(prepared_data):
+    data = prepared_data
+    config = small_config(architecture=gnn.SEPARATE_TCN_ARCHITECTURE)
+    model = gnn.make_model(config, data)
+    assert not hasattr(model, "sections")
+    assert len(model.motion_sections) == len(model.skill_sections) == len(joint.HORIZONS) == 3
+    temporal = [
+        *(section.temporal for section in model.motion_sections),
+        *(section.temporal for section in model.skill_sections),
+    ]
+    assert len(temporal) == len({id(section) for section in temporal}) == 6
+    assert all(section.receptive_field >= joint.HISTORY_STEPS for section in temporal)
+
+    batch = data.batch(data.indices["train"])
+    outputs = model(batch["inputs"])
+    assert outputs["motion"].shape == (len(batch["inputs"]), 3, 6)
+    assert outputs["skill_log_probs"].shape == (len(batch["inputs"]), 3, len(data.classes))
+    torch.testing.assert_close(
+        outputs["skill_log_probs"].exp().sum(-1),
+        torch.ones(len(batch["inputs"]), 3),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+
+    motion_loss = gnn.masked_huber_loss(
+        outputs["motion"], batch["motion_targets"], batch["motion_valid"]
+    )
+    motion_loss.backward()
+    assert all(
+        section.temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
+        for section in model.motion_sections
+    )
+    assert all(
+        section.temporal.blocks[0].convolutions[0].weight.grad is None
+        for section in model.skill_sections
+    )
+
+    model = gnn.make_model(config, data)
+    outputs = model(batch["inputs"])
+    mapping = gnn.hierarchy_mapping_tensors(data.manifest["skill_hierarchy"], "cpu")
+    skill_loss = gnn.masked_hierarchical_skill_loss(
+        outputs["family_logits"],
+        outputs["direction_logits"],
+        batch["skill_targets"],
+        mapping,
+        **gnn.hierarchical_loss_settings(config),
+    )
+    skill_loss = skill_loss + config["intent_loss_weight"] * gnn.masked_loss(
+        outputs["intent_logits"], batch["intent_targets"]
+    )
+    skill_loss.backward()
+    assert all(
+        section.temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
+        for section in model.skill_sections
+    )
+    assert all(
+        section.temporal.blocks[0].convolutions[0].weight.grad is None
+        for section in model.motion_sections
+    )
+
+
 def test_joint_training_selects_reloads_and_reports_validation(prepared_data, tmp_path):
     data = prepared_data
     config = small_config()
@@ -159,6 +221,20 @@ def test_joint_training_selects_reloads_and_reports_validation(prepared_data, tm
     )
 
 
+def test_six_tcn_training_checkpoint_uses_distinct_contract(prepared_data, tmp_path):
+    data = prepared_data
+    config = small_config(architecture=gnn.SEPARATE_TCN_ARCHITECTURE)
+    run = tmp_path / "six-tcn-run"
+    history = gnn.train_model(data, run, config, device="cpu")
+    assert len(history) == 1
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["architecture"] == gnn.SEPARATE_TCN_ARCHITECTURE
+    assert metadata["model_contract"] == gnn.SEPARATE_TCN_MODEL_CONTRACT
+    restored, checkpoint = gnn.load_selected_model(data, run)
+    assert isinstance(restored, gnn.JointForecastHGTSeparateHorizonTCN)
+    assert checkpoint["model_contract"] == gnn.SEPARATE_TCN_MODEL_CONTRACT
+
+
 def test_dataset_receipt_wait_rechecks_and_has_a_hard_timeout(tmp_path, monkeypatch):
     receipt = tmp_path / "latest_dataset.json"
     waits = []
@@ -182,7 +258,7 @@ def test_dataset_receipt_wait_rechecks_and_has_a_hard_timeout(tmp_path, monkeypa
     assert waits == [60]
 
 
-def test_notebook_34_is_clean_compiles_and_documents_joint_selection():
+def test_notebook_34_compiles_and_documents_joint_selection():
     path = ROOT / "notebooks/34_train_joint_motion_skill_hgt_horizon_tcn.ipynb"
     notebook = json.loads(path.read_text(encoding="utf-8"))
     source = "\n".join(
@@ -201,6 +277,27 @@ def test_notebook_34_is_clean_compiles_and_documents_joint_selection():
     )
     assert "three independent" in markdown
     assert "exact-skill NLL" in markdown
+    assert "Validation remains unopened" in markdown
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            ast.parse("".join(cell["source"]))
+
+
+def test_notebook_35_is_clean_and_configures_six_independent_tcns():
+    path = ROOT / "notebooks/35_train_joint_motion_skill_separate_horizon_tcns.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = "\n".join(
+        "".join(cell.get("source", [])) for cell in notebook["cells"] if cell["cell_type"] == "code"
+    )
+    markdown = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "markdown"
+    )
+    assert "SEPARATE_TCN_ARCHITECTURE" in source
+    assert "SEPARATE_TCN_MODEL_CONTRACT" in source
+    assert "motion_sections" in source and "skill_sections" in source
+    assert "six TCN blocks in total" in markdown
     assert "Validation remains unopened" in markdown
     for cell in notebook["cells"]:
         if cell["cell_type"] == "code":
