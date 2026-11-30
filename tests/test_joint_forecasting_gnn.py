@@ -235,6 +235,40 @@ def test_six_tcn_training_checkpoint_uses_distinct_contract(prepared_data, tmp_p
     assert checkpoint["model_contract"] == gnn.SEPARATE_TCN_MODEL_CONTRACT
 
 
+def test_evaluation_interval_skips_full_reports_but_always_evaluates_final_epoch(
+    prepared_data, tmp_path
+):
+    data = prepared_data
+    config = small_config(epochs=3, evaluation_interval=2)
+    run = tmp_path / "cadenced-evaluation-run"
+    callbacks = []
+
+    def record_callback(row, *_):
+        callbacks.append(row["epoch"])
+
+    history = gnn.train_model(data, run, config, device="cpu", callback=record_callback)
+    assert history.evaluated.tolist() == [False, True, True]
+    assert callbacks == [2, 3]
+    assert np.isnan(history.loc[0, "test_selection_score"])
+    assert np.isfinite(history.loc[1:, "test_selection_score"]).all()
+    assert not (run / "epochs/epoch_001_test_skill.csv").exists()
+    assert (run / "epochs/epoch_002_test_skill.csv").is_file()
+    assert (run / "epochs/epoch_003_test_skill.csv").is_file()
+    assert (run / "best.pt").is_file()
+    status = joint.read_json(run / "training_status.json")
+    assert status["status"] == "completed"
+    assert np.isfinite(status["best_test_selection_score"])
+
+
+def test_efficiency_configuration_is_validated():
+    with pytest.raises(ValueError, match="evaluation_interval"):
+        gnn._validate_training_config(small_config(evaluation_interval=0))
+    with pytest.raises(TypeError, match="fused_adamw"):
+        gnn._validate_training_config(small_config(fused_adamw=1))
+    with pytest.raises(ValueError, match="precision"):
+        gnn._validate_training_config(small_config(evaluation_precision="fp16"))
+
+
 def test_dataset_receipt_wait_rechecks_and_has_a_hard_timeout(tmp_path, monkeypatch):
     receipt = tmp_path / "latest_dataset.json"
     waits = []
@@ -298,6 +332,36 @@ def test_notebook_35_is_clean_and_configures_six_independent_tcns():
     assert "SEPARATE_TCN_MODEL_CONTRACT" in source
     assert "motion_sections" in source and "skill_sections" in source
     assert "six TCN blocks in total" in markdown
+    assert "Validation remains unopened" in markdown
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            ast.parse("".join(cell["source"]))
+            assert cell["execution_count"] is None
+            assert not cell["outputs"]
+
+
+def test_notebook_36_configures_weighted_efficient_six_tcn_training():
+    path = ROOT / "notebooks/36_train_joint_motion_skill_efficient_six_tcns.ipynb"
+    notebook = json.loads(path.read_text(encoding="utf-8"))
+    source = "\n".join(
+        "".join(cell.get("source", [])) for cell in notebook["cells"] if cell["cell_type"] == "code"
+    )
+    markdown = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "markdown"
+    )
+    assert "SEPARATE_TCN_ARCHITECTURE" in source
+    assert "BVR_JOINT_FORECAST_MOTION_LOSS_WEIGHT" in source
+    assert "BVR_JOINT_FORECAST_SKILL_LOSS_WEIGHT" in source
+    assert '"skill_loss_weight": SKILL_LOSS_WEIGHT' in source
+    assert "SKILL_LOSS_WEIGHT = float" in source and ", 1.5))" in source
+    assert '"evaluation_interval": EVALUATION_INTERVAL' in source
+    assert '"evaluation_batch_size": int' in source
+    assert '"evaluation_precision": "bf16"' in source
+    assert '"fused_adamw": True' in source
+    assert "1.32" in markdown and "1.67" in markdown
+    assert "transition" in markdown.lower() and "calibration" in markdown.lower()
     assert "Validation remains unopened" in markdown
     for cell in notebook["cells"]:
         if cell["cell_type"] == "code":

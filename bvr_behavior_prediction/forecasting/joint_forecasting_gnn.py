@@ -70,6 +70,9 @@ def default_training_config(architecture=ARCHITECTURE):
         "epochs": 100,
         "batch_size": 256,
         "evaluation_batch_size": 256,
+        "evaluation_interval": 1,
+        "evaluation_precision": "fp32",
+        "fused_adamw": False,
         "learning_rate": 3e-4,
         "weight_decay": 0.01,
         "gradient_clip": 1.0,
@@ -1200,6 +1203,7 @@ def evaluate(
     """Stream physical motion and exact/hierarchical skill metrics."""
     model.eval()
     device = torch.device(device)
+    evaluation_precision = effective_precision(device, config.get("evaluation_precision", "fp32"))
     ids = data.indices[split]
     if not len(ids):
         raise ValueError(f"No samples in {split}")
@@ -1240,7 +1244,7 @@ def evaluate(
         for start in range(0, len(ids), batch_size):
             batch_ids = ids[start : start + batch_size]
             batch = data.batch(batch_ids, device)
-            with _autocast(device, "fp32"):
+            with _autocast(device, evaluation_precision):
                 outputs = model(batch["inputs"])
             motion_element = nn.functional.smooth_l1_loss(
                 outputs["motion"].float(),
@@ -1249,8 +1253,8 @@ def evaluate(
                 reduction="none",
             ).mean(-1)
             skill_element = hierarchical_example_losses(
-                outputs["family_logits"],
-                outputs["direction_logits"],
+                outputs["family_logits"].float(),
+                outputs["direction_logits"].float(),
                 batch["skill_targets"],
                 mapping,
                 class_weights,
@@ -1512,6 +1516,7 @@ def _validate_training_config(config):
         "epochs",
         "batch_size",
         "evaluation_batch_size",
+        "evaluation_interval",
         "cpu_threads",
         "early_stopping_min_epochs",
         "early_stopping_patience",
@@ -1561,7 +1566,10 @@ def _validate_training_config(config):
         raise ValueError("Only warmup_cosine scheduling is supported")
     if not isinstance(config["early_stopping"], bool):
         raise TypeError("early_stopping must be boolean")
+    if not isinstance(config["fused_adamw"], bool):
+        raise TypeError("fused_adamw must be boolean")
     effective_precision(torch.device("cpu"), config["precision"])
+    effective_precision(torch.device("cpu"), config["evaluation_precision"])
     hierarchical_loss_settings(config)
 
 
@@ -1637,8 +1645,12 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
     mapping = hierarchy_mapping_tensors(data.manifest["skill_hierarchy"], device)
     class_weights = _class_weight_tensor(class_weight_state, device)
     handedness_weights = _handedness_weight_tensor(handedness_weight_state, device)
+    fused_adamw = bool(config["fused_adamw"] and device.type == "cuda")
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=config["learning_rate"], weight_decay=config["weight_decay"]
+        model.parameters(),
+        lr=config["learning_rate"],
+        weight_decay=config["weight_decay"],
+        fused=fused_adamw,
     )
     steps_per_epoch = math.ceil(len(data.indices["train"]) / config["batch_size"])
     total_updates = config["epochs"] * steps_per_epoch
@@ -1681,6 +1693,10 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         "numpy_version": np.__version__,
         "device": str(device),
         "effective_precision": precision,
+        "effective_evaluation_precision": effective_precision(
+            device, config["evaluation_precision"]
+        ),
+        "effective_fused_adamw": fused_adamw,
         "class_weighting": class_weight_state,
         "handedness_weighting": handedness_weight_state,
         "training_objective": (
@@ -1774,58 +1790,76 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 {name: float(value.detach().cpu()) for name, value in losses.items()}
             )
 
-        train_result = evaluate(
-            model,
-            data,
-            "train",
-            device,
-            config["evaluation_batch_size"],
-            config,
-            class_weight_state,
-            handedness_weight_state,
-        )
-        test_result = evaluate(
-            model,
-            data,
-            "test",
-            device,
-            config["evaluation_batch_size"],
-            config,
-            class_weight_state,
-            handedness_weight_state,
-        )
-        score = selection_score(test_result, config, len(data.classes))
-        test_motion = float(test_result["motion_metrics"].normalized_rmse.mean())
-        test_skill_nll = float(test_result["skill_metrics"].nll.mean())
-        improved = score < best_score
-        if improved:
-            best_score, best_epoch, stale_epochs = score, epoch, 0
-            best_components = {
-                "test_mean_normalized_motion_rmse": test_motion,
-                "test_mean_exact_skill_nll": test_skill_nll,
-                "test_normalized_skill_nll": test_skill_nll / math.log(len(data.classes)),
-            }
-        elif epoch >= config["early_stopping_min_epochs"]:
-            stale_epochs += 1
-        stopped = bool(
-            config["early_stopping"]
-            and epoch >= config["early_stopping_min_epochs"]
-            and stale_epochs >= config["early_stopping_patience"]
-        )
+        evaluated = epoch % config["evaluation_interval"] == 0 or epoch == config["epochs"]
+        train_result = test_result = None
+        batch_mean = {
+            name: float(np.mean([values[name] for values in batch_losses]))
+            for name in ("total", "motion", "skill", "intent")
+        }
+        score = test_motion = test_skill_nll = float("nan")
+        improved = stopped = False
+        if evaluated:
+            train_result = evaluate(
+                model,
+                data,
+                "train",
+                device,
+                config["evaluation_batch_size"],
+                config,
+                class_weight_state,
+                handedness_weight_state,
+            )
+            test_result = evaluate(
+                model,
+                data,
+                "test",
+                device,
+                config["evaluation_batch_size"],
+                config,
+                class_weight_state,
+                handedness_weight_state,
+            )
+            score = selection_score(test_result, config, len(data.classes))
+            test_motion = float(test_result["motion_metrics"].normalized_rmse.mean())
+            test_skill_nll = float(test_result["skill_metrics"].nll.mean())
+            improved = score < best_score
+            if improved:
+                best_score, best_epoch, stale_epochs = score, epoch, 0
+                best_components = {
+                    "test_mean_normalized_motion_rmse": test_motion,
+                    "test_mean_exact_skill_nll": test_skill_nll,
+                    "test_normalized_skill_nll": test_skill_nll / math.log(len(data.classes)),
+                }
+            elif epoch >= config["early_stopping_min_epochs"]:
+                stale_epochs += 1
+            stopped = bool(
+                config["early_stopping"]
+                and epoch >= config["early_stopping_min_epochs"]
+                and stale_epochs >= config["early_stopping_patience"]
+            )
         row = {
             "epoch": epoch,
-            "train_total_loss": train_result["losses"]["total"],
-            "test_total_loss": test_result["losses"]["total"],
-            "train_motion_huber": train_result["losses"]["motion"],
-            "test_motion_huber": test_result["losses"]["motion"],
-            "train_skill_loss": train_result["losses"]["skill"],
-            "test_skill_loss": test_result["losses"]["skill"],
-            "train_intent_nll": train_result["losses"]["intent"],
-            "test_intent_nll": test_result["losses"]["intent"],
+            "evaluated": evaluated,
+            "train_total_loss": (
+                train_result["losses"]["total"] if evaluated else batch_mean["total"]
+            ),
+            "test_total_loss": test_result["losses"]["total"] if evaluated else float("nan"),
+            "train_motion_huber": (
+                train_result["losses"]["motion"] if evaluated else batch_mean["motion"]
+            ),
+            "test_motion_huber": (test_result["losses"]["motion"] if evaluated else float("nan")),
+            "train_skill_loss": (
+                train_result["losses"]["skill"] if evaluated else batch_mean["skill"]
+            ),
+            "test_skill_loss": test_result["losses"]["skill"] if evaluated else float("nan"),
+            "train_intent_nll": (
+                train_result["losses"]["intent"] if evaluated else batch_mean["intent"]
+            ),
+            "test_intent_nll": test_result["losses"]["intent"] if evaluated else float("nan"),
             "test_mean_normalized_motion_rmse": test_motion,
             "test_mean_exact_skill_nll": test_skill_nll,
             "test_selection_score": score,
-            "train_batch_total_loss": float(np.mean([values["total"] for values in batch_losses])),
+            "train_batch_total_loss": batch_mean["total"],
             "learning_rate": optimizer.param_groups[0]["lr"],
             "improved": improved,
             "best_epoch": best_epoch,
@@ -1835,18 +1869,19 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             "seconds": time.perf_counter() - started,
         }
         history.append(row)
-        train_result["motion_metrics"].to_csv(
-            output / "epochs" / f"epoch_{epoch:03d}_train_motion.csv", index=False
-        )
-        test_result["motion_metrics"].to_csv(
-            output / "epochs" / f"epoch_{epoch:03d}_test_motion.csv", index=False
-        )
-        train_result["skill_metrics"].to_csv(
-            output / "epochs" / f"epoch_{epoch:03d}_train_skill.csv", index=False
-        )
-        test_result["skill_metrics"].to_csv(
-            output / "epochs" / f"epoch_{epoch:03d}_test_skill.csv", index=False
-        )
+        if evaluated:
+            train_result["motion_metrics"].to_csv(
+                output / "epochs" / f"epoch_{epoch:03d}_train_motion.csv", index=False
+            )
+            test_result["motion_metrics"].to_csv(
+                output / "epochs" / f"epoch_{epoch:03d}_test_motion.csv", index=False
+            )
+            train_result["skill_metrics"].to_csv(
+                output / "epochs" / f"epoch_{epoch:03d}_train_skill.csv", index=False
+            )
+            test_result["skill_metrics"].to_csv(
+                output / "epochs" / f"epoch_{epoch:03d}_test_skill.csv", index=False
+            )
         pd.DataFrame(history).to_csv(output / "history.csv", index=False)
         payload = _checkpoint_payload(
             model,
@@ -1879,11 +1914,11 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 "status": "early_stopped" if stopped else "running",
                 "epoch": epoch,
                 "best_epoch": best_epoch,
-                "best_test_selection_score": best_score,
+                "best_test_selection_score": best_score if math.isfinite(best_score) else None,
                 **best_components,
             },
         )
-        if callback:
+        if callback and evaluated:
             callback(
                 row,
                 train_result["motion_metrics"],

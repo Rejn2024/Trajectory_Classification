@@ -216,6 +216,17 @@ samples controlled scenarios, runs scripted policies through the same adapter us
 BVR Sim, writes the canonical Parquet layout, and performs schema and leakage checks.
 The notebook marks the single environment-factory seam that must be replaced to run
 the workflow against a pinned BVR Sim checkout.
+
+## Joint trajectory and skill forecasting
+
+[`36_train_joint_motion_skill_efficient_six_tcns.ipynb`](notebooks/36_train_joint_motion_skill_efficient_six_tcns.ipynb)
+trains the six-TCN model introduced in notebook 35 with separately adjustable motion
+and skill-branch loss weights (defaults 1.0 and 1.5). It reduces average epoch time by
+evaluating every fifth epoch, using larger mixed-precision evaluation batches, and using
+fused AdamW on CUDA. The notebook records a timing-based speedup estimate and documents
+prioritized experiments for improving skill-transition prediction, rare-skill performance,
+long-horizon context, and calibration.
+
 ## F-16 scripted-manoeuvre video
 
 The runnable [`f16_scripted_manoeuvre_video.ipynb`](notebooks/f16_scripted_manoeuvre_video.ipynb)
