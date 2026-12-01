@@ -227,6 +227,14 @@ fused AdamW on CUDA. The notebook records a timing-based speedup estimate and do
 prioritized experiments for improving skill-transition prediction, rare-skill performance,
 long-horizon context, and calibration.
 
+[`37_prepare_transition_aware_joint_forecasting.ipynb`](notebooks/37_prepare_transition_aware_joint_forecasting.ipynb)
+derives exact opponent-skill transition targets and training-only rare/transition priority
+scores over notebook-33 data. [`38_train_transition_aware_mixed_six_tcns.ipynb`](notebooks/38_train_transition_aware_mixed_six_tcns.ipynb)
+adds one auxiliary transition head to each skill TCN and trains with configurable mixed
+natural/priority minibatches. The natural-to-priority draw ratio and auxiliary intent-loss
+weight are direct notebook/environment parameters. Test and validation evaluation retain
+their original natural distributions.
+
 ## F-16 scripted-manoeuvre video
 
 The runnable [`f16_scripted_manoeuvre_video.ipynb`](notebooks/f16_scripted_manoeuvre_video.ipynb)

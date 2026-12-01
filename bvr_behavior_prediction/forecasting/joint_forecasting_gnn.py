@@ -26,7 +26,6 @@ from bvr_behavior_prediction.enemy_missile_models import (
 )
 
 from .joint_forecasting import (
-    DATA_CONTRACT,
     HISTORY_STEPS,
     HORIZONS,
     MOTION_TARGET_FIELDS,
@@ -42,9 +41,12 @@ MODEL_CONTRACT = "joint-motion-skill-hgt-v2-horizon-tcn-v1"
 ARCHITECTURE = "hgt_v2_horizon_tcn_joint_motion_skill"
 SEPARATE_TCN_MODEL_CONTRACT = "joint-motion-skill-hgt-v2-separate-horizon-tcn-v1"
 SEPARATE_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill"
+TRANSITION_TCN_MODEL_CONTRACT = "joint-motion-skill-transition-hgt-v2-separate-horizon-tcn-v1"
+TRANSITION_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill_transition"
 MODEL_CONTRACTS = {
     ARCHITECTURE: MODEL_CONTRACT,
     SEPARATE_TCN_ARCHITECTURE: SEPARATE_TCN_MODEL_CONTRACT,
+    TRANSITION_TCN_ARCHITECTURE: TRANSITION_TCN_MODEL_CONTRACT,
 }
 
 
@@ -80,6 +82,12 @@ def default_training_config(architecture=ARCHITECTURE):
         "motion_loss_weight": 1.0,
         "skill_loss_weight": 1.0,
         "intent_loss_weight": 0.25,
+        "transition_loss_weight": 0.25,
+        "transition_positive_weighting": "sqrt_inverse",
+        "max_transition_positive_weight": 20.0,
+        "sampling_strategy": "uniform",
+        "natural_draw_weight": 3.0,
+        "priority_draw_weight": 1.0,
         "hierarchical_loss": "partial_credit",
         "family_reward": 1.0,
         "handedness_reward": 1.0,
@@ -600,6 +608,7 @@ class _SkillTemporalSection(nn.Module):
         num_families,
         num_pairs,
         num_intents,
+        predict_transition=False,
     ):
         super().__init__()
         self.temporal = _history_tcn(width, kernel_size, dilations, dropout)
@@ -607,15 +616,19 @@ class _SkillTemporalSection(nn.Module):
         self.family_head = _prediction_head(width, num_families, dropout)
         self.direction_head = _prediction_head(width, num_pairs * 2, dropout)
         self.intent_head = _prediction_head(width, num_intents, dropout)
+        self.transition_head = _prediction_head(width, 1, dropout) if predict_transition else None
         self.num_pairs = num_pairs
 
     def forward(self, frames):
         shared = self.norm(self.temporal(frames)[:, -1])
-        return {
+        result = {
             "family_logits": self.family_head(shared),
             "direction_logits": self.direction_head(shared).reshape(-1, self.num_pairs, 2),
             "intent_logits": self.intent_head(shared),
         }
+        if self.transition_head is not None:
+            result["transition_logits"] = self.transition_head(shared).squeeze(-1)
+        return result
 
 
 class JointForecastHGTSeparateHorizonTCN(_JointFrameHGT):
@@ -631,6 +644,7 @@ class JointForecastHGTSeparateHorizonTCN(_JointFrameHGT):
         tcn_kernel_size=3,
         tcn_dilations=(1, 2, 4, 8),
         dropout=0.25,
+        predict_transition=False,
         **graph_options,
     ):
         JointForecastHGTHorizonTCN._validate_hierarchy(num_classes, skill_hierarchy)
@@ -654,6 +668,7 @@ class JointForecastHGTSeparateHorizonTCN(_JointFrameHGT):
                     num_families,
                     num_pairs,
                     num_intents,
+                    predict_transition,
                 )
                 for _ in HORIZONS
             ]
@@ -680,17 +695,27 @@ class JointForecastHGTSeparateHorizonTCN(_JointFrameHGT):
         frames = self.encode_frames(windows)
         motion = torch.stack([section(frames) for section in self.motion_sections], dim=1)
         skill_outputs = [section(frames) for section in self.skill_sections]
+        output_keys = ["family_logits", "direction_logits", "intent_logits"]
+        if "transition_logits" in skill_outputs[0]:
+            output_keys.append("transition_logits")
         result = {
             "motion": motion,
             **{
                 key: torch.stack([output[key] for output in skill_outputs], dim=1)
-                for key in ("family_logits", "direction_logits", "intent_logits")
+                for key in output_keys
             },
         }
         result["skill_log_probs"] = self.compose_skill_log_probabilities(
             result["family_logits"], result["direction_logits"]
         )
         return result
+
+
+class JointForecastHGTTransitionSeparateHorizonTCN(JointForecastHGTSeparateHorizonTCN):
+    """Six task-specific TCNs plus one transition head per skill horizon."""
+
+    def __init__(self, **options):
+        super().__init__(predict_transition=True, **options)
 
 
 def model_configuration(config):
@@ -720,6 +745,7 @@ def make_model(config, data):
     model_type = {
         ARCHITECTURE: JointForecastHGTHorizonTCN,
         SEPARATE_TCN_ARCHITECTURE: JointForecastHGTSeparateHorizonTCN,
+        TRANSITION_TCN_ARCHITECTURE: JointForecastHGTTransitionSeparateHorizonTCN,
     }[config["architecture"]]
     return model_type(
         **options,
@@ -907,6 +933,60 @@ def _handedness_weight_tensor(state, device):
     )
 
 
+def fit_transition_weighting(data, config):
+    """Fit positive-class weights on retained training transition labels only."""
+    if not hasattr(data, "transition_targets"):
+        return None
+    mode = config["transition_positive_weighting"]
+    cap = config["max_transition_positive_weight"]
+    if mode not in ("none", "sqrt_inverse", "inverse"):
+        raise ValueError("transition_positive_weighting must be none, sqrt_inverse or inverse")
+    targets = np.asarray(data.transition_targets[data.indices["train"]])
+    negative = (targets == 0).sum(axis=0)
+    positive = (targets == 1).sum(axis=0)
+    if mode == "none":
+        weights = np.ones(len(HORIZONS), dtype=np.float64)
+    else:
+        power = 0.5 if mode == "sqrt_inverse" else 1.0
+        ratio = np.divide(
+            negative,
+            positive,
+            out=np.ones(len(HORIZONS), dtype=np.float64),
+            where=positive > 0,
+        )
+        weights = np.minimum(cap, np.maximum(1.0, ratio**power))
+    return {
+        "mode": mode,
+        "max_transition_positive_weight": float(cap),
+        "horizons_s": HORIZONS.tolist(),
+        "negative_counts": negative.tolist(),
+        "positive_counts": positive.tolist(),
+        "positive_weights": weights.tolist(),
+        "fitted_on": "retained training transition labels only; missing=-1 excluded",
+    }
+
+
+def _transition_weight_tensor(state, device):
+    return (
+        None
+        if state is None
+        else torch.tensor(state["positive_weights"], dtype=torch.float32, device=device)
+    )
+
+
+def transition_weight_table(state):
+    if state is None:
+        return pd.DataFrame()
+    return pd.DataFrame(
+        {
+            "horizon_s": state["horizons_s"],
+            "persistent_training_windows": state["negative_counts"],
+            "transition_training_windows": state["positive_counts"],
+            "positive_weight": state["positive_weights"],
+        }
+    )
+
+
 def masked_huber_loss(prediction, target, valid, beta=1.0):
     if prediction.shape != target.shape or prediction.shape[-2:] != (3, 6):
         raise ValueError("Expected matching (batch, 3, 6) motion predictions and targets")
@@ -927,6 +1007,59 @@ def masked_loss(logits, targets):
     active = counts > 0
     per_horizon = losses.sum(0) / counts.clamp_min(1)
     return (per_horizon * active).sum() / active.sum().clamp_min(1)
+
+
+def masked_transition_loss(logits, targets, positive_weights=None):
+    """Equal-horizon binary transition loss with independently missing labels."""
+    if logits.shape != targets.shape or logits.shape[1] != len(HORIZONS):
+        raise ValueError("Expected matching (batch, horizons) transition logits and targets")
+    valid = targets >= 0
+    safe = targets.clamp_min(0).float()
+    losses = nn.functional.binary_cross_entropy_with_logits(logits.float(), safe, reduction="none")
+    if positive_weights is not None:
+        if positive_weights.shape != (len(HORIZONS),):
+            raise ValueError("Expected one transition positive weight per horizon")
+        losses = losses * torch.where(safe > 0, positive_weights[None], 1)
+    counts = valid.sum(0)
+    active = counts > 0
+    per_horizon = (losses * valid).sum(0) / counts.clamp_min(1)
+    return (per_horizon * active).sum() / active.sum().clamp_min(1)
+
+
+def training_minibatches(data, config, rng):
+    """Return one epoch of uniform or natural/priority mixed minibatches."""
+    training = np.asarray(data.indices["train"], dtype=np.int64)
+    batch_size = config["batch_size"]
+    if config["sampling_strategy"] == "uniform":
+        order = rng.permutation(training)
+        return [order[start : start + batch_size] for start in range(0, len(order), batch_size)]
+    if not hasattr(data, "priority_sampling_scores"):
+        raise ValueError("mixed_priority sampling requires transition-prepared data")
+    priority = training[data.priority_sampling_scores[training] > 0]
+    if not len(priority):
+        raise ValueError("No priority training windows are available")
+    probabilities = data.priority_sampling_scores[priority].astype(np.float64)
+    probabilities /= probabilities.sum()
+    natural_fraction = config["natural_draw_weight"] / (
+        config["natural_draw_weight"] + config["priority_draw_weight"]
+    )
+    natural_order = rng.permutation(training)
+    natural_cursor = 0
+    batches = []
+    for start in range(0, len(training), batch_size):
+        size = min(batch_size, len(training) - start)
+        natural_count = min(size, max(1, round(size * natural_fraction)))
+        priority_count = size - natural_count
+        natural = natural_order[natural_cursor : natural_cursor + natural_count]
+        natural_cursor += natural_count
+        selected = (
+            rng.choice(priority, size=priority_count, replace=True, p=probabilities)
+            if priority_count
+            else np.empty(0, dtype=np.int64)
+        )
+        batch = np.concatenate((natural, selected))
+        batches.append(batch[rng.permutation(len(batch))])
+    return batches
 
 
 def masked_joint_skill_nll(log_probabilities, targets):
@@ -1112,6 +1245,7 @@ def joint_data_loss(
     mapping,
     class_weights=None,
     handedness_weights=None,
+    transition_positive_weights=None,
 ):
     settings = hierarchical_loss_settings(config)
     motion = masked_huber_loss(
@@ -1130,10 +1264,27 @@ def joint_data_loss(
         **settings,
     )
     intent = masked_loss(outputs["intent_logits"], batch["intent_targets"])
+    transition = motion.new_zeros(())
+    if "transition_logits" in outputs:
+        if "transition_targets" not in batch:
+            raise ValueError("Transition architecture requires transition targets")
+        transition = masked_transition_loss(
+            outputs["transition_logits"],
+            batch["transition_targets"],
+            transition_positive_weights,
+        )
     total = config["motion_loss_weight"] * motion + config["skill_loss_weight"] * (
-        skill + config["intent_loss_weight"] * intent
+        skill
+        + config["intent_loss_weight"] * intent
+        + config["transition_loss_weight"] * transition
     )
-    return {"total": total, "motion": motion, "skill": skill, "intent": intent}
+    return {
+        "total": total,
+        "motion": motion,
+        "skill": skill,
+        "intent": intent,
+        "transition": transition,
+    }
 
 
 def _metric_accumulators(num_classes):
@@ -1198,6 +1349,7 @@ def evaluate(
     config,
     class_weight_state=None,
     handedness_weight_state=None,
+    transition_weight_state=None,
     collect=False,
 ):
     """Stream physical motion and exact/hierarchical skill metrics."""
@@ -1210,6 +1362,7 @@ def evaluate(
     mapping = hierarchy_mapping_tensors(data.manifest["skill_hierarchy"], device)
     class_weights = _class_weight_tensor(class_weight_state, device)
     handedness_weights = _handedness_weight_tensor(handedness_weight_state, device)
+    transition_positive_weights = _transition_weight_tensor(transition_weight_state, device)
     settings = hierarchical_loss_settings(config)
     hierarchy = data.manifest["skill_hierarchy"]
     skill_family = np.asarray(hierarchy["skill_to_family"], dtype=np.int64)
@@ -1224,12 +1377,29 @@ def evaluate(
         "motion": np.zeros(len(HORIZONS), dtype=np.float64),
         "skill": np.zeros(len(HORIZONS), dtype=np.float64),
         "intent": np.zeros(len(HORIZONS), dtype=np.float64),
+        "transition": np.zeros(len(HORIZONS), dtype=np.float64),
     }
     loss_counts = {
         "motion": np.zeros(len(HORIZONS), dtype=np.int64),
         "skill": np.zeros(len(HORIZONS), dtype=np.int64),
         "intent": np.zeros(len(HORIZONS), dtype=np.int64),
+        "transition": np.zeros(len(HORIZONS), dtype=np.int64),
     }
+    transition_acc = [
+        {"count": 0, "positive": 0, "correct": 0, "tp": 0, "fp": 0, "fn": 0, "nll": 0.0}
+        for _ in HORIZONS
+    ]
+    conditioned_skill_acc = [
+        [
+            {
+                "count": 0,
+                "nll": 0.0,
+                "confusion": np.zeros((len(data.classes), len(data.classes)), dtype=np.int64),
+            }
+            for _ in range(2)
+        ]
+        for _ in HORIZONS
+    ]
     collected = {
         name: []
         for name in (
@@ -1238,6 +1408,7 @@ def evaluate(
             "family_probabilities",
             "direction_probabilities",
             "intent_probabilities",
+            "transition_probabilities",
         )
     }
     with torch.inference_mode():
@@ -1267,11 +1438,30 @@ def evaluate(
                 ignore_index=-1,
                 reduction="none",
             )
-            for name, values, mask in (
+            loss_items = [
                 ("motion", motion_element, batch["motion_valid"]),
                 ("skill", skill_element, batch["skill_targets"] >= 0),
                 ("intent", intent_element, batch["intent_targets"] >= 0),
-            ):
+            ]
+            transition_probabilities = None
+            if "transition_logits" in outputs:
+                transition_targets = batch["transition_targets"]
+                transition_valid = transition_targets >= 0
+                transition_safe = transition_targets.clamp_min(0).float()
+                transition_element = nn.functional.binary_cross_entropy_with_logits(
+                    outputs["transition_logits"].float(),
+                    transition_safe,
+                    reduction="none",
+                )
+                if transition_positive_weights is not None:
+                    transition_element = transition_element * torch.where(
+                        transition_safe > 0,
+                        transition_positive_weights[None],
+                        1,
+                    )
+                loss_items.append(("transition", transition_element, transition_valid))
+                transition_probabilities = outputs["transition_logits"].float().sigmoid()
+            for name, values, mask in loss_items:
                 loss_sums[name] += (values * mask).sum(0).cpu().numpy()
                 loss_counts[name] += mask.sum(0).cpu().numpy()
 
@@ -1294,6 +1484,33 @@ def evaluate(
             direction_prediction = outputs["direction_logits"].float().argmax(-1).cpu().numpy()
             intent_prediction = outputs["intent_logits"].float().argmax(-1).cpu().numpy()
             skill_truth = data.skill_targets[batch_ids]
+
+            if transition_probabilities is not None:
+                transition_probability = transition_probabilities.cpu().numpy()
+                transition_truth = data.transition_targets[batch_ids]
+                transition_prediction = transition_probability >= 0.5
+                for horizon in range(len(HORIZONS)):
+                    valid_transition = transition_truth[:, horizon] >= 0
+                    truth_transition = transition_truth[valid_transition, horizon]
+                    predicted_transition = transition_prediction[valid_transition, horizon]
+                    probability = np.clip(
+                        transition_probability[valid_transition, horizon], 1e-7, 1 - 1e-7
+                    )
+                    accumulator = transition_acc[horizon]
+                    accumulator["count"] += len(truth_transition)
+                    accumulator["positive"] += int(truth_transition.sum())
+                    accumulator["correct"] += int((predicted_transition == truth_transition).sum())
+                    accumulator["tp"] += int((predicted_transition & (truth_transition == 1)).sum())
+                    accumulator["fp"] += int((predicted_transition & (truth_transition == 0)).sum())
+                    accumulator["fn"] += int(
+                        ((~predicted_transition) & (truth_transition == 1)).sum()
+                    )
+                    accumulator["nll"] += float(
+                        -(
+                            truth_transition * np.log(probability)
+                            + (1 - truth_transition) * np.log(1 - probability)
+                        ).sum()
+                    )
 
             for horizon in range(len(HORIZONS)):
                 selected = motion_mask[:, horizon]
@@ -1360,6 +1577,18 @@ def evaluate(
                     np.add.at(values["confusion"], (truth, predicted), 1)
                     np.add.at(values["class_nll"], truth, nll)
                     np.add.at(values["class_count"], truth, 1)
+                    if hasattr(data, "transition_targets"):
+                        transition_state = data.transition_targets[batch_ids[valid], horizon]
+                        for state in (0, 1):
+                            state_mask = transition_state == state
+                            condition = conditioned_skill_acc[horizon][state]
+                            condition["count"] += int(state_mask.sum())
+                            condition["nll"] += float(nll[state_mask].sum())
+                            np.add.at(
+                                condition["confusion"],
+                                (truth[state_mask], predicted[state_mask]),
+                                1,
+                            )
 
             if collect:
                 collected["motion"].append(predicted_motion.astype(np.float32))
@@ -1373,6 +1602,10 @@ def evaluate(
                 collected["intent_probabilities"].append(
                     outputs["intent_logits"].float().softmax(-1).cpu().numpy().astype(np.float32)
                 )
+                if transition_probabilities is not None:
+                    collected["transition_probabilities"].append(
+                        transition_probabilities.cpu().numpy().astype(np.float32)
+                    )
 
     motion_rows = []
     skill_rows = []
@@ -1463,22 +1696,82 @@ def evaluate(
                 }
             )
 
+    transition_rows = []
+    conditioned_skill_rows = []
+    if "transition_logits" in outputs:
+        for horizon, seconds in enumerate(HORIZONS):
+            values = transition_acc[horizon]
+            count = values["count"]
+            precision = (
+                values["tp"] / (values["tp"] + values["fp"]) if values["tp"] + values["fp"] else 0.0
+            )
+            recall = (
+                values["tp"] / (values["tp"] + values["fn"]) if values["tp"] + values["fn"] else 0.0
+            )
+            transition_rows.append(
+                {
+                    "split": split,
+                    "horizon_s": float(seconds),
+                    "samples": count,
+                    "transitions": values["positive"],
+                    "transition_rate": values["positive"] / count,
+                    "nll": values["nll"] / count,
+                    "accuracy": values["correct"] / count,
+                    "precision": precision,
+                    "recall": recall,
+                    "f1": (
+                        2 * precision * recall / (precision + recall) if precision + recall else 0.0
+                    ),
+                }
+            )
+            for state, name in enumerate(("persistent", "transition")):
+                condition = conditioned_skill_acc[horizon][state]
+                conditioned_skill_rows.append(
+                    {
+                        "split": split,
+                        "horizon_s": float(seconds),
+                        "condition": name,
+                        "samples": condition["count"],
+                        "exact_skill_nll": (
+                            condition["nll"] / condition["count"]
+                            if condition["count"]
+                            else float("nan")
+                        ),
+                        "exact_skill_accuracy": (
+                            np.trace(condition["confusion"]) / condition["count"]
+                            if condition["count"]
+                            else float("nan")
+                        ),
+                        "exact_skill_macro_f1": _macro_f1(condition["confusion"]),
+                    }
+                )
+
     # The motion training objective averages every valid sample-horizon pair,
     # while notebook 28's categorical objectives first average each horizon.
     averaged_losses = {"motion": float(loss_sums["motion"].sum() / loss_counts["motion"].sum())}
-    for name in ("skill", "intent"):
+    for name in ("skill", "intent", "transition"):
         active = loss_counts[name] > 0
-        averaged_losses[name] = float(np.mean(loss_sums[name][active] / loss_counts[name][active]))
+        averaged_losses[name] = (
+            float(np.mean(loss_sums[name][active] / loss_counts[name][active]))
+            if active.any()
+            else 0.0
+        )
     averaged_losses["total"] = config["motion_loss_weight"] * averaged_losses["motion"] + config[
         "skill_loss_weight"
-    ] * (averaged_losses["skill"] + config["intent_loss_weight"] * averaged_losses["intent"])
+    ] * (
+        averaged_losses["skill"]
+        + config["intent_loss_weight"] * averaged_losses["intent"]
+        + config.get("transition_loss_weight", 0.0) * averaged_losses["transition"]
+    )
     return {
         "losses": averaged_losses,
         "motion_metrics": pd.DataFrame(motion_rows),
         "skill_metrics": pd.DataFrame(skill_rows),
+        "transition_metrics": pd.DataFrame(transition_rows),
+        "conditioned_skill_metrics": pd.DataFrame(conditioned_skill_rows),
         "skill_per_class": pd.DataFrame(per_class_rows),
         "predictions": (
-            {name: np.concatenate(values) for name, values in collected.items()}
+            {name: np.concatenate(values) for name, values in collected.items() if values}
             if collect
             else None
         ),
@@ -1534,6 +1827,8 @@ def _validate_training_config(config):
         "skill_loss_weight",
         "selection_motion_weight",
         "selection_skill_weight",
+        "natural_draw_weight",
+        "priority_draw_weight",
     )
     for name in positive_fields:
         value = config[name]
@@ -1544,7 +1839,12 @@ def _validate_training_config(config):
             or value <= 0
         ):
             raise ValueError(f"{name} must be finite and positive")
-    for name in ("weight_decay", "l1_lambda", "intent_loss_weight"):
+    for name in (
+        "weight_decay",
+        "l1_lambda",
+        "intent_loss_weight",
+        "transition_loss_weight",
+    ):
         value = config[name]
         if (
             isinstance(value, bool)
@@ -1553,7 +1853,11 @@ def _validate_training_config(config):
             or value < 0
         ):
             raise ValueError(f"{name} must be finite and nonnegative")
-    for name in ("warmup_fraction", "warmup_start_ratio", "min_lr_ratio"):
+    for name in (
+        "warmup_fraction",
+        "warmup_start_ratio",
+        "min_lr_ratio",
+    ):
         value = config[name]
         if (
             isinstance(value, bool)
@@ -1562,6 +1866,22 @@ def _validate_training_config(config):
             or not 0 <= value <= 1
         ):
             raise ValueError(f"{name} must be finite and between zero and one")
+    if config["sampling_strategy"] not in ("uniform", "mixed_priority"):
+        raise ValueError("sampling_strategy must be uniform or mixed_priority")
+    if config["transition_positive_weighting"] not in (
+        "none",
+        "sqrt_inverse",
+        "inverse",
+    ):
+        raise ValueError("Invalid transition_positive_weighting")
+    transition_cap = config["max_transition_positive_weight"]
+    if (
+        isinstance(transition_cap, bool)
+        or not isinstance(transition_cap, (int, float))
+        or not math.isfinite(transition_cap)
+        or transition_cap < 1
+    ):
+        raise ValueError("max_transition_positive_weight must be finite and at least one")
     if config["lr_schedule"] != "warmup_cosine":
         raise ValueError("Only warmup_cosine scheduling is supported")
     if not isinstance(config["early_stopping"], bool):
@@ -1590,6 +1910,7 @@ def _checkpoint_payload(
     run,
     class_weight_state,
     handedness_weight_state,
+    transition_weight_state,
 ):
     return {
         "model_contract": run["model_contract"],
@@ -1612,6 +1933,7 @@ def _checkpoint_payload(
         "feature_names": data.manifest["features"],
         "motion_target_contract": data.manifest["motion_target_contract"],
         "skill_target_contract": data.manifest["skill_target_contract"],
+        "transition_target_contract": data.manifest.get("transition_target_contract"),
         "skill_hierarchy": data.manifest["skill_hierarchy"],
         "intent_supervision": data.manifest["intent_supervision"],
         "feature_mean": data.mean,
@@ -1619,18 +1941,26 @@ def _checkpoint_payload(
         "target_scale": data.target_scale,
         "class_weighting": class_weight_state,
         "handedness_weighting": handedness_weight_state,
+        "transition_weighting": transition_weight_state,
     }
 
 
 def train_model(data, output, config=None, device=None, resume=False, callback=None):
     """Fit the joint network, selecting on test motion RMSE and exact skill NLL."""
-    if not isinstance(data, JointForecastData) or data.manifest["data_contract"] != DATA_CONTRACT:
-        raise ValueError("Expected notebook-33 joint forecasting data")
+    if not isinstance(data, JointForecastData):
+        raise TypeError("Expected notebook-33 or transition-aware joint forecasting data")
     overrides = config or {}
     architecture = overrides.get("architecture", ARCHITECTURE)
     config = {**default_training_config(architecture), **overrides}
     config["tcn_dilations"] = list(config["tcn_dilations"])
     _validate_training_config(config)
+    transition_architecture = architecture == TRANSITION_TCN_ARCHITECTURE
+    if transition_architecture and not hasattr(data, "transition_targets"):
+        raise ValueError("Transition architecture requires notebook-37 prepared data")
+    if config["sampling_strategy"] == "mixed_priority" and not hasattr(
+        data, "priority_sampling_scores"
+    ):
+        raise ValueError("Mixed-priority sampling requires notebook-37 prepared data")
     output = Path(output).expanduser().resolve()
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.set_num_threads(config["cpu_threads"])
@@ -1641,10 +1971,12 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
 
     class_weight_state = fit_class_weighting(data, config)
     handedness_weight_state = fit_handedness_weighting(data, config)
+    transition_weight_state = fit_transition_weighting(data, config)
     model = make_model(config, data).to(device)
     mapping = hierarchy_mapping_tensors(data.manifest["skill_hierarchy"], device)
     class_weights = _class_weight_tensor(class_weight_state, device)
     handedness_weights = _handedness_weight_tensor(handedness_weight_state, device)
+    transition_positive_weights = _transition_weight_tensor(transition_weight_state, device)
     fused_adamw = bool(config["fused_adamw"] and device.type == "cuda")
     optimizer = torch.optim.AdamW(
         model.parameters(),
@@ -1682,6 +2014,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         "input_contract": data.manifest["input_contract"],
         "motion_target_contract": data.manifest["motion_target_contract"],
         "skill_target_contract": data.manifest["skill_target_contract"],
+        "transition_target_contract": data.manifest.get("transition_target_contract"),
         "motion_target_fields": data.manifest["motion_target_fields"],
         "skill_hierarchy": data.manifest["skill_hierarchy"],
         "intent_supervision": data.manifest["intent_supervision"],
@@ -1699,8 +2032,27 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         "effective_fused_adamw": fused_adamw,
         "class_weighting": class_weight_state,
         "handedness_weighting": handedness_weight_state,
+        "transition_weighting": transition_weight_state,
+        "sampling": {
+            "strategy": config["sampling_strategy"],
+            "natural_draw_weight": config["natural_draw_weight"],
+            "priority_draw_weight": config["priority_draw_weight"],
+            "natural_draw_fraction": config["natural_draw_weight"]
+            / (config["natural_draw_weight"] + config["priority_draw_weight"]),
+            "priority_draw_fraction": config["priority_draw_weight"]
+            / (config["natural_draw_weight"] + config["priority_draw_weight"]),
+            "epoch_draws": len(data.indices["train"]),
+            "priority_pool": int((data.priority_sampling_scores[data.indices["train"]] > 0).sum())
+            if hasattr(data, "priority_sampling_scores")
+            else 0,
+            "held_out_distribution": "natural and never resampled",
+        },
         "training_objective": (
             "motion_weight * masked normalized Smooth-L1 + skill_weight * "
+            "(hierarchical partial-credit loss + intent_weight * intent CE + "
+            "transition_weight * transition BCE) + L1"
+            if transition_architecture
+            else "motion_weight * masked normalized Smooth-L1 + skill_weight * "
             "(hierarchical partial-credit loss + intent_weight * intent CE) + L1"
         ),
         "selection": (
@@ -1726,6 +2078,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             "hgt_source_sha256",
             "class_weighting",
             "handedness_weighting",
+            "transition_weighting",
         )
         if any(saved_run.get(key) != run.get(key) for key in compared):
             raise ValueError(
@@ -1752,9 +2105,13 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         write_json(output / "run.json", run)
         write_json(output / "class_weighting.json", class_weight_state)
         write_json(output / "handedness_weighting.json", handedness_weight_state)
+        write_json(output / "transition_weighting.json", transition_weight_state)
         class_weight_table(class_weight_state).to_csv(output / "class_weights.csv", index=False)
         handedness_weight_table(handedness_weight_state).to_csv(
             output / "handedness_weights.csv", index=False
+        )
+        transition_weight_table(transition_weight_state).to_csv(
+            output / "transition_weights.csv", index=False
         )
         shutil.copy2(source_path, output / "training_source.py")
         shutil.copy2(hgt_path, output / "hgt_source.py")
@@ -1762,10 +2119,9 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
     for epoch in range(first_epoch, config["epochs"] + 1):
         started = time.perf_counter()
         model.train()
-        order = rng.permutation(data.indices["train"])
         batch_losses = []
-        for start in range(0, len(order), config["batch_size"]):
-            batch = data.batch(order[start : start + config["batch_size"]], device)
+        for batch_ids in training_minibatches(data, config, rng):
+            batch = data.batch(batch_ids, device)
             optimizer.zero_grad(set_to_none=True)
             with _autocast(device, precision):
                 outputs = model(batch["inputs"])
@@ -1776,6 +2132,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                     mapping,
                     class_weights,
                     handedness_weights,
+                    transition_positive_weights,
                 )
                 penalty = config["l1_lambda"] * l1_penalty(model)
                 loss = losses["total"] + penalty
@@ -1794,7 +2151,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         train_result = test_result = None
         batch_mean = {
             name: float(np.mean([values[name] for values in batch_losses]))
-            for name in ("total", "motion", "skill", "intent")
+            for name in ("total", "motion", "skill", "intent", "transition")
         }
         score = test_motion = test_skill_nll = float("nan")
         improved = stopped = False
@@ -1808,6 +2165,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 config,
                 class_weight_state,
                 handedness_weight_state,
+                transition_weight_state,
             )
             test_result = evaluate(
                 model,
@@ -1818,6 +2176,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 config,
                 class_weight_state,
                 handedness_weight_state,
+                transition_weight_state,
             )
             score = selection_score(test_result, config, len(data.classes))
             test_motion = float(test_result["motion_metrics"].normalized_rmse.mean())
@@ -1856,6 +2215,17 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 train_result["losses"]["intent"] if evaluated else batch_mean["intent"]
             ),
             "test_intent_nll": test_result["losses"]["intent"] if evaluated else float("nan"),
+            "train_transition_bce": (
+                train_result["losses"]["transition"] if evaluated else batch_mean["transition"]
+            ),
+            "test_transition_bce": (
+                test_result["losses"]["transition"] if evaluated else float("nan")
+            ),
+            "test_mean_transition_f1": (
+                float(test_result["transition_metrics"].f1.mean())
+                if evaluated and not test_result["transition_metrics"].empty
+                else float("nan")
+            ),
             "test_mean_normalized_motion_rmse": test_motion,
             "test_mean_exact_skill_nll": test_skill_nll,
             "test_selection_score": score,
@@ -1882,6 +2252,23 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             test_result["skill_metrics"].to_csv(
                 output / "epochs" / f"epoch_{epoch:03d}_test_skill.csv", index=False
             )
+            if not train_result["transition_metrics"].empty:
+                train_result["transition_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_train_transition.csv",
+                    index=False,
+                )
+                test_result["transition_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_test_transition.csv",
+                    index=False,
+                )
+                train_result["conditioned_skill_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_train_skill_by_transition.csv",
+                    index=False,
+                )
+                test_result["conditioned_skill_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_test_skill_by_transition.csv",
+                    index=False,
+                )
         pd.DataFrame(history).to_csv(output / "history.csv", index=False)
         payload = _checkpoint_payload(
             model,
@@ -1900,6 +2287,7 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             run,
             class_weight_state,
             handedness_weight_state,
+            transition_weight_state,
         )
         if improved:
             checkpoint = output / "checkpoints" / f"epoch_{epoch:03d}.pt"
@@ -1962,6 +2350,8 @@ def load_selected_model(data, run, device="cpu"):
         or checkpoint.get("feature_names") != data.manifest["features"]
         or checkpoint.get("skill_hierarchy") != data.manifest["skill_hierarchy"]
         or checkpoint.get("intent_supervision") != data.manifest["intent_supervision"]
+        or checkpoint.get("transition_target_contract")
+        != data.manifest.get("transition_target_contract")
     ):
         raise ValueError("Checkpoint contract, data, features, or taxonomy differs")
     config = {**checkpoint["training"], **checkpoint["model_config"]}
@@ -1990,15 +2380,35 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
         run / "selection.json",
         *[run / f"predictions_{split}.npz" for split in SPLITS],
     ]
+    has_transition = metadata.get("architecture") == TRANSITION_TCN_ARCHITECTURE
+    if has_transition:
+        required.extend(
+            (
+                run / "final_transition_metrics.csv",
+                run / "final_skill_by_transition_metrics.csv",
+            )
+        )
     if not overwrite and all(path.exists() for path in required):
-        return {
+        results = {
             "motion": pd.read_csv(run / "final_motion_metrics.csv"),
             "skill": pd.read_csv(run / "final_skill_metrics.csv"),
             "per_class": pd.read_csv(run / "final_skill_per_class.csv"),
         }
+        if has_transition:
+            results["transition"] = pd.read_csv(run / "final_transition_metrics.csv")
+            results["conditioned_skill"] = pd.read_csv(
+                run / "final_skill_by_transition_metrics.csv"
+            )
+        return results
     model, checkpoint = load_selected_model(data, run, device)
     config = checkpoint["training"]
-    motion_rows, skill_rows, per_class_rows = [], [], []
+    motion_rows, skill_rows, per_class_rows, transition_rows, conditioned_rows = (
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
     for split in SPLITS:
         result = evaluate(
             model,
@@ -2009,28 +2419,41 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
             config,
             checkpoint["class_weighting"],
             checkpoint["handedness_weighting"],
+            checkpoint.get("transition_weighting"),
             collect=True,
         )
         motion_rows.append(result["motion_metrics"])
         skill_rows.append(result["skill_metrics"])
         per_class_rows.append(result["skill_per_class"])
+        if not result["transition_metrics"].empty:
+            transition_rows.append(result["transition_metrics"])
+            conditioned_rows.append(result["conditioned_skill_metrics"])
         ids = result["ids"]
         predictions = result["predictions"]
+        prediction_payload = {
+            "sample_ids": ids,
+            "motion_prediction": predictions["motion"],
+            "motion_target": data.motion_targets[ids],
+            "motion_baseline": data.baseline[ids],
+            "motion_valid": data.motion_valid[ids],
+            "skill_probabilities": predictions["skill_probabilities"],
+            "skill_target": data.skill_targets[ids],
+            "family_probabilities": predictions["family_probabilities"],
+            "family_target": data.family_targets[ids],
+            "direction_probabilities": predictions["direction_probabilities"],
+            "direction_target": data.direction_targets[ids],
+            "intent_probabilities": predictions["intent_probabilities"],
+            "intent_target": data.intent_targets[ids],
+        }
+        if "transition_probabilities" in predictions:
+            prediction_payload.update(
+                transition_probabilities=predictions["transition_probabilities"],
+                transition_target=data.transition_targets[ids],
+                current_target_skill=data.current_target_skills[ids],
+            )
         np.savez_compressed(
             run / f"predictions_{split}.npz",
-            sample_ids=ids,
-            motion_prediction=predictions["motion"],
-            motion_target=data.motion_targets[ids],
-            motion_baseline=data.baseline[ids],
-            motion_valid=data.motion_valid[ids],
-            skill_probabilities=predictions["skill_probabilities"],
-            skill_target=data.skill_targets[ids],
-            family_probabilities=predictions["family_probabilities"],
-            family_target=data.family_targets[ids],
-            direction_probabilities=predictions["direction_probabilities"],
-            direction_target=data.direction_targets[ids],
-            intent_probabilities=predictions["intent_probabilities"],
-            intent_target=data.intent_targets[ids],
+            **prediction_payload,
         )
     results = {
         "motion": pd.concat(motion_rows, ignore_index=True),
@@ -2040,6 +2463,13 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
     results["motion"].to_csv(run / "final_motion_metrics.csv", index=False)
     results["skill"].to_csv(run / "final_skill_metrics.csv", index=False)
     results["per_class"].to_csv(run / "final_skill_per_class.csv", index=False)
+    if transition_rows:
+        results["transition"] = pd.concat(transition_rows, ignore_index=True)
+        results["transition"].to_csv(run / "final_transition_metrics.csv", index=False)
+        results["conditioned_skill"] = pd.concat(conditioned_rows, ignore_index=True)
+        results["conditioned_skill"].to_csv(
+            run / "final_skill_by_transition_metrics.csv", index=False
+        )
     write_json(
         run / "selection.json",
         {
