@@ -90,6 +90,8 @@ def test_draw_ratio_and_intent_weight_are_directly_configurable():
         gnn._validate_training_config(small_config(natural_draw_weight=0.0))
     with pytest.raises(ValueError, match="intent_loss_weight"):
         gnn._validate_training_config(small_config(intent_loss_weight=-0.1))
+    with pytest.raises(TypeError, match="evaluate_train_split"):
+        gnn._validate_training_config(small_config(evaluate_train_split=1))
 
 
 def test_transition_model_and_loss_reach_all_six_tcns(transition_data):
@@ -124,7 +126,12 @@ def test_transition_model_and_loss_reach_all_six_tcns(transition_data):
 
 def test_transition_training_reports_and_reloads(transition_data, tmp_path):
     run = tmp_path / "run"
-    history = gnn.train_model(transition_data, run, small_config(), device="cpu")
+    history = gnn.train_model(
+        transition_data,
+        run,
+        small_config(evaluate_train_split=False),
+        device="cpu",
+    )
     assert np.isfinite(history.test_transition_bce).all()
     assert np.isfinite(history.test_mean_transition_f1).all()
     metadata = joint.read_json(run / "run.json")
@@ -134,6 +141,10 @@ def test_transition_training_reports_and_reloads(transition_data, tmp_path):
     assert metadata["sampling"]["priority_draw_weight"] == pytest.approx(1.0)
     assert metadata["sampling"]["natural_draw_fraction"] == pytest.approx(0.75)
     assert metadata["training"]["intent_loss_weight"] == pytest.approx(0.25)
+    assert metadata["epoch_efficiency"]["loss_metric_device_transfers_per_epoch"] == 1
+    assert not metadata["epoch_efficiency"]["evaluate_train_split"]
+    assert not (run / "epochs/epoch_001_train_motion.csv").exists()
+    assert (run / "epochs/epoch_001_test_motion.csv").is_file()
     results = gnn.final_evaluation(transition_data, run, batch_size=32)
     assert set(results) == {
         "motion",
@@ -185,6 +196,15 @@ def test_transition_notebooks_are_clean_and_explicit():
             '"priority_draw_weight": PRIORITY_DRAW_WEIGHT',
             '"intent_loss_weight": INTENT_LOSS_WEIGHT',
             '"transition_loss_weight": TRANSITION_LOSS_WEIGHT',
+            '"batch_size": TRAIN_BATCH_SIZE',
+            '"evaluation_batch_size": EVALUATION_BATCH_SIZE',
+            '"evaluate_train_split": EVALUATE_TRAIN_SPLIT',
         ],
-        ["transition BCE", "mixed minibatch", "Validation remains unopened"],
+        [
+            "transition BCE",
+            "mixed minibatch",
+            "Validation remains unopened",
+            "1.5625x",
+            "15-35% shorter average epochs",
+        ],
     )

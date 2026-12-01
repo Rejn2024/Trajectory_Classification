@@ -233,7 +233,11 @@ scores over notebook-33 data. [`38_train_transition_aware_mixed_six_tcns.ipynb`]
 adds one auxiliary transition head to each skill TCN and trains with configurable mixed
 natural/priority minibatches. The natural-to-priority draw ratio and auxiliary intent-loss
 weight are direct notebook/environment parameters. Test and validation evaluation retain
-their original natural distributions.
+their original natural distributions. With approximately 1.6x available VRAM, notebook 38
+defaults to a 400-example training batch and 1,600-example evaluation batch, accumulates
+loss diagnostics on-device, and omits the redundant scheduled training-split inference
+pass. The notebook documents an estimated 15-35% average epoch-time reduction and the
+controls for restoring the prior behavior.
 
 ## F-16 scripted-manoeuvre video
 

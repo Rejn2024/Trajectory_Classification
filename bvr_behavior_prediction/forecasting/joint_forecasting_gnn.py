@@ -73,6 +73,7 @@ def default_training_config(architecture=ARCHITECTURE):
         "batch_size": 256,
         "evaluation_batch_size": 256,
         "evaluation_interval": 1,
+        "evaluate_train_split": True,
         "evaluation_precision": "fp32",
         "fused_adamw": False,
         "learning_rate": 3e-4,
@@ -1886,6 +1887,8 @@ def _validate_training_config(config):
         raise ValueError("Only warmup_cosine scheduling is supported")
     if not isinstance(config["early_stopping"], bool):
         raise TypeError("early_stopping must be boolean")
+    if not isinstance(config["evaluate_train_split"], bool):
+        raise TypeError("evaluate_train_split must be boolean")
     if not isinstance(config["fused_adamw"], bool):
         raise TypeError("fused_adamw must be boolean")
     effective_precision(torch.device("cpu"), config["precision"])
@@ -2047,6 +2050,12 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             else 0,
             "held_out_distribution": "natural and never resampled",
         },
+        "epoch_efficiency": {
+            "optimizer_steps_per_epoch": steps_per_epoch,
+            "loss_metric_device_transfers_per_epoch": 1,
+            "evaluate_train_split": config["evaluate_train_split"],
+            "test_evaluation_interval": config["evaluation_interval"],
+        },
         "training_objective": (
             "motion_weight * masked normalized Smooth-L1 + skill_weight * "
             "(hierarchical partial-credit loss + intent_weight * intent CE + "
@@ -2119,7 +2128,11 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
     for epoch in range(first_epoch, config["epochs"] + 1):
         started = time.perf_counter()
         model.train()
-        batch_losses = []
+        loss_names = ("total", "motion", "skill", "intent", "transition")
+        batch_loss_sums = {
+            name: torch.zeros((), dtype=torch.float32, device=device) for name in loss_names
+        }
+        batch_count = 0
         for batch_ids in training_minibatches(data, config, rng):
             batch = data.batch(batch_ids, device)
             optimizer.zero_grad(set_to_none=True)
@@ -2143,30 +2156,36 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             optimizer.step()
             scheduler.step()
             optimizer_steps += 1
-            batch_losses.append(
-                {name: float(value.detach().cpu()) for name, value in losses.items()}
-            )
+            for name in loss_names:
+                batch_loss_sums[name].add_(losses[name].detach().float())
+            batch_count += 1
 
         evaluated = epoch % config["evaluation_interval"] == 0 or epoch == config["epochs"]
         train_result = test_result = None
-        batch_mean = {
-            name: float(np.mean([values[name] for values in batch_losses]))
-            for name in ("total", "motion", "skill", "intent", "transition")
-        }
+        if not batch_count:
+            raise ValueError("No training minibatches were produced")
+        batch_means = (
+            torch.stack([batch_loss_sums[name] for name in loss_names])
+            .div(batch_count)
+            .cpu()
+            .numpy()
+        )
+        batch_mean = dict(zip(loss_names, batch_means.tolist()))
         score = test_motion = test_skill_nll = float("nan")
         improved = stopped = False
         if evaluated:
-            train_result = evaluate(
-                model,
-                data,
-                "train",
-                device,
-                config["evaluation_batch_size"],
-                config,
-                class_weight_state,
-                handedness_weight_state,
-                transition_weight_state,
-            )
+            if config["evaluate_train_split"]:
+                train_result = evaluate(
+                    model,
+                    data,
+                    "train",
+                    device,
+                    config["evaluation_batch_size"],
+                    config,
+                    class_weight_state,
+                    handedness_weight_state,
+                    transition_weight_state,
+                )
             test_result = evaluate(
                 model,
                 data,
@@ -2200,23 +2219,29 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
             "epoch": epoch,
             "evaluated": evaluated,
             "train_total_loss": (
-                train_result["losses"]["total"] if evaluated else batch_mean["total"]
+                train_result["losses"]["total"] if train_result is not None else batch_mean["total"]
             ),
             "test_total_loss": test_result["losses"]["total"] if evaluated else float("nan"),
             "train_motion_huber": (
-                train_result["losses"]["motion"] if evaluated else batch_mean["motion"]
+                train_result["losses"]["motion"]
+                if train_result is not None
+                else batch_mean["motion"]
             ),
             "test_motion_huber": (test_result["losses"]["motion"] if evaluated else float("nan")),
             "train_skill_loss": (
-                train_result["losses"]["skill"] if evaluated else batch_mean["skill"]
+                train_result["losses"]["skill"] if train_result is not None else batch_mean["skill"]
             ),
             "test_skill_loss": test_result["losses"]["skill"] if evaluated else float("nan"),
             "train_intent_nll": (
-                train_result["losses"]["intent"] if evaluated else batch_mean["intent"]
+                train_result["losses"]["intent"]
+                if train_result is not None
+                else batch_mean["intent"]
             ),
             "test_intent_nll": test_result["losses"]["intent"] if evaluated else float("nan"),
             "train_transition_bce": (
-                train_result["losses"]["transition"] if evaluated else batch_mean["transition"]
+                train_result["losses"]["transition"]
+                if train_result is not None
+                else batch_mean["transition"]
             ),
             "test_transition_bce": (
                 test_result["losses"]["transition"] if evaluated else float("nan")
@@ -2240,29 +2265,33 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         }
         history.append(row)
         if evaluated:
-            train_result["motion_metrics"].to_csv(
-                output / "epochs" / f"epoch_{epoch:03d}_train_motion.csv", index=False
-            )
+            if train_result is not None:
+                train_result["motion_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_train_motion.csv",
+                    index=False,
+                )
+                train_result["skill_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_train_skill.csv",
+                    index=False,
+                )
             test_result["motion_metrics"].to_csv(
                 output / "epochs" / f"epoch_{epoch:03d}_test_motion.csv", index=False
-            )
-            train_result["skill_metrics"].to_csv(
-                output / "epochs" / f"epoch_{epoch:03d}_train_skill.csv", index=False
             )
             test_result["skill_metrics"].to_csv(
                 output / "epochs" / f"epoch_{epoch:03d}_test_skill.csv", index=False
             )
-            if not train_result["transition_metrics"].empty:
-                train_result["transition_metrics"].to_csv(
-                    output / "epochs" / f"epoch_{epoch:03d}_train_transition.csv",
-                    index=False,
-                )
+            if not test_result["transition_metrics"].empty:
+                if train_result is not None:
+                    train_result["transition_metrics"].to_csv(
+                        output / "epochs" / f"epoch_{epoch:03d}_train_transition.csv",
+                        index=False,
+                    )
+                    train_result["conditioned_skill_metrics"].to_csv(
+                        output / "epochs" / f"epoch_{epoch:03d}_train_skill_by_transition.csv",
+                        index=False,
+                    )
                 test_result["transition_metrics"].to_csv(
                     output / "epochs" / f"epoch_{epoch:03d}_test_transition.csv",
-                    index=False,
-                )
-                train_result["conditioned_skill_metrics"].to_csv(
-                    output / "epochs" / f"epoch_{epoch:03d}_train_skill_by_transition.csv",
                     index=False,
                 )
                 test_result["conditioned_skill_metrics"].to_csv(
@@ -2309,9 +2338,9 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
         if callback and evaluated:
             callback(
                 row,
-                train_result["motion_metrics"],
+                (train_result["motion_metrics"] if train_result is not None else pd.DataFrame()),
                 test_result["motion_metrics"],
-                train_result["skill_metrics"],
+                (train_result["skill_metrics"] if train_result is not None else pd.DataFrame()),
                 test_result["skill_metrics"],
             )
         if stopped:
