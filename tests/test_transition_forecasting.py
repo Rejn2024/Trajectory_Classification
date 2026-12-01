@@ -199,6 +199,8 @@ def test_transition_notebooks_are_clean_and_explicit():
             '"batch_size": TRAIN_BATCH_SIZE',
             '"evaluation_batch_size": EVALUATION_BATCH_SIZE',
             '"evaluate_train_split": EVALUATE_TRAIN_SPLIT',
+            "progress_callback=epoch_output",
+            "train transition BCE",
         ],
         [
             "transition BCE",

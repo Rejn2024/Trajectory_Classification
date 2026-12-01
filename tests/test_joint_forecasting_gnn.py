@@ -242,13 +242,22 @@ def test_evaluation_interval_skips_full_reports_but_always_evaluates_final_epoch
     config = small_config(epochs=3, evaluation_interval=2)
     run = tmp_path / "cadenced-evaluation-run"
     callbacks = []
+    progress_callbacks = []
 
     def record_callback(row, *_):
         callbacks.append(row["epoch"])
 
-    history = gnn.train_model(data, run, config, device="cpu", callback=record_callback)
+    history = gnn.train_model(
+        data,
+        run,
+        config,
+        device="cpu",
+        callback=record_callback,
+        progress_callback=lambda row: progress_callbacks.append(row["epoch"]),
+    )
     assert history.evaluated.tolist() == [False, True, True]
     assert callbacks == [2, 3]
+    assert progress_callbacks == [1, 2, 3]
     assert np.isnan(history.loc[0, "test_selection_score"])
     assert np.isfinite(history.loc[1:, "test_selection_score"]).all()
     assert not (run / "epochs/epoch_001_test_skill.csv").exists()

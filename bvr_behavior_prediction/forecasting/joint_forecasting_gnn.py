@@ -1948,8 +1948,21 @@ def _checkpoint_payload(
     }
 
 
-def train_model(data, output, config=None, device=None, resume=False, callback=None):
-    """Fit the joint network, selecting on test motion RMSE and exact skill NLL."""
+def train_model(
+    data,
+    output,
+    config=None,
+    device=None,
+    resume=False,
+    callback=None,
+    progress_callback=None,
+):
+    """Fit the joint network, selecting on test motion RMSE and exact skill NLL.
+
+    ``progress_callback`` receives the history row after every epoch. ``callback``
+    retains its existing, heavier contract and runs only when full evaluation is
+    scheduled.
+    """
     if not isinstance(data, JointForecastData):
         raise TypeError("Expected notebook-33 or transition-aware joint forecasting data")
     overrides = config or {}
@@ -2335,6 +2348,8 @@ def train_model(data, output, config=None, device=None, resume=False, callback=N
                 **best_components,
             },
         )
+        if progress_callback:
+            progress_callback(row)
         if callback and evaluated:
             callback(
                 row,
