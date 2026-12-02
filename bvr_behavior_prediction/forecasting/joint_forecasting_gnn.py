@@ -45,7 +45,7 @@ SEPARATE_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill"
 TRANSITION_TCN_MODEL_CONTRACT = "joint-motion-skill-transition-hgt-v2-separate-horizon-tcn-v1"
 TRANSITION_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill_transition"
 HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT = (
-    "joint-motion-skill-transition-hgt-v2-heading-spherical-separate-horizon-tcn-v1"
+    "joint-motion-skill-transition-hgt-v2-observer-heading-spherical-separate-horizon-tcn-v2"
 )
 HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE = (
     "hgt_v2_heading_spherical_separate_horizon_tcn_joint_motion_skill_transition"
@@ -770,28 +770,30 @@ class JointForecastHGTTransitionSeparateHorizonTCN(JointForecastHGTSeparateHoriz
         super().__init__(predict_transition=True, **options)
 
 
-def heading_relative_spherical_features(vectors, source_velocity):
-    """Encode NWU vectors as magnitude and cyclic angles about source heading.
+def heading_relative_spherical_features(vectors, reference_velocity):
+    """Encode NWU vectors as magnitude and cyclic angles about a reference heading.
 
-    Heading is the source velocity projected into the North/West plane.  The
-    returned fields are magnitude, sin/cos azimuth, then sin/cos elevation.
-    Zero-magnitude vectors use the neutral direction (azimuth=elevation=0).
+    Heading is the supplied velocity projected into the North/West plane. The
+    observer velocity is supplied throughout the spherical model, so all its
+    angles use one observer-aircraft reference. The returned fields are
+    magnitude, sin/cos azimuth, then sin/cos elevation. Zero-magnitude vectors
+    use the neutral direction (azimuth=elevation=0).
     """
-    if vectors.shape != source_velocity.shape or vectors.shape[-1] != 3:
-        raise ValueError("Expected matching (..., 3) NWU vectors and source velocities")
+    if vectors.shape != reference_velocity.shape or vectors.shape[-1] != 3:
+        raise ValueError("Expected matching (..., 3) NWU vectors and reference velocities")
     vectors = vectors.float()
-    source_velocity = source_velocity.float()
+    reference_velocity = reference_velocity.float()
     epsilon = torch.finfo(vectors.dtype).eps
 
-    heading_norm = torch.linalg.vector_norm(source_velocity[..., :2], dim=-1)
+    heading_norm = torch.linalg.vector_norm(reference_velocity[..., :2], dim=-1)
     heading_cos = torch.where(
         heading_norm > epsilon,
-        source_velocity[..., 0] / heading_norm.clamp_min(epsilon),
+        reference_velocity[..., 0] / heading_norm.clamp_min(epsilon),
         torch.ones_like(heading_norm),
     )
     heading_sin = torch.where(
         heading_norm > epsilon,
-        source_velocity[..., 1] / heading_norm.clamp_min(epsilon),
+        reference_velocity[..., 1] / heading_norm.clamp_min(epsilon),
         torch.zeros_like(heading_norm),
     )
     forward = vectors[..., 0] * heading_cos + vectors[..., 1] * heading_sin
@@ -822,24 +824,24 @@ def heading_relative_spherical_features(vectors, source_velocity):
     return torch.stack((magnitude, azimuth_sin, azimuth_cos, elevation_sin, elevation_cos), dim=-1)
 
 
-def heading_relative_cartesian(spherical, source_velocity):
+def heading_relative_cartesian(spherical, reference_velocity):
     """Invert heading-relative magnitude/sin/cos angles into world NWU vectors."""
-    if spherical.shape[:-1] != source_velocity.shape[:-1] or (
-        spherical.shape[-1] != 5 or source_velocity.shape[-1] != 3
+    if spherical.shape[:-1] != reference_velocity.shape[:-1] or (
+        spherical.shape[-1] != 5 or reference_velocity.shape[-1] != 3
     ):
         raise ValueError("Expected matching (..., 5) spherical and (..., 3) heading inputs")
     spherical = spherical.float()
-    source_velocity = source_velocity.float()
+    reference_velocity = reference_velocity.float()
     epsilon = torch.finfo(spherical.dtype).eps
-    heading_norm = torch.linalg.vector_norm(source_velocity[..., :2], dim=-1)
+    heading_norm = torch.linalg.vector_norm(reference_velocity[..., :2], dim=-1)
     heading_cos = torch.where(
         heading_norm > epsilon,
-        source_velocity[..., 0] / heading_norm.clamp_min(epsilon),
+        reference_velocity[..., 0] / heading_norm.clamp_min(epsilon),
         torch.ones_like(heading_norm),
     )
     heading_sin = torch.where(
         heading_norm > epsilon,
-        source_velocity[..., 1] / heading_norm.clamp_min(epsilon),
+        reference_velocity[..., 1] / heading_norm.clamp_min(epsilon),
         torch.zeros_like(heading_norm),
     )
     magnitude = spherical[..., 0]
@@ -855,11 +857,12 @@ def heading_relative_cartesian(spherical, source_velocity):
 class JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN(
     JointForecastHGTTransitionSeparateHorizonTCN
 ):
-    """Transition-aware six-TCN model with heading-relative spherical geometry."""
+    """Six-TCN model with all spherical angles relative to observer heading."""
 
     EDGE_FEATURES = HEADING_SPHERICAL_EDGE_FEATURES
     EDGE_COORDINATE_SYSTEM = (
-        "heading-relative spherical node and edge line-of-sight/relative-velocity geometry"
+        "observer-aircraft-heading-relative spherical node and edge "
+        "line-of-sight/relative-velocity geometry"
     )
     OPPONENT_NODE_FEATURES = 12
     FRIENDLY_MISSILE_NODE_FEATURES = 10
@@ -966,13 +969,14 @@ class JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN(
     def _edge_geometry(self, raw, friendly, hostile):
         positions, velocities = self._world_states(raw, friendly, hostile)
         source_velocity = velocities[:, self.sources]
+        observer_velocity = velocities[:, :1].expand(-1, len(self.sources), -1)
         line_of_sight = positions[:, self.destinations] - positions[:, self.sources]
         relative_velocity = velocities[:, self.destinations] - source_velocity
         line_of_sight_spherical = heading_relative_spherical_features(
-            line_of_sight, source_velocity
+            line_of_sight, observer_velocity
         )
         relative_velocity_spherical = heading_relative_spherical_features(
-            relative_velocity, source_velocity
+            relative_velocity, observer_velocity
         )
 
         distance = line_of_sight_spherical[..., 0]
@@ -985,8 +989,8 @@ class JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN(
         approach_distance = torch.linalg.vector_norm(
             line_of_sight + approach_time.unsqueeze(-1) * relative_velocity, dim=-1
         )
-        bearing_alignment = (line_of_sight * source_velocity).sum(-1) / (
-            distance * torch.linalg.vector_norm(source_velocity, dim=-1)
+        bearing_alignment = (line_of_sight * observer_velocity).sum(-1) / (
+            distance * torch.linalg.vector_norm(observer_velocity, dim=-1)
         ).clamp_min(1)
         bearing_alignment = bearing_alignment.clamp(-1, 1)
 

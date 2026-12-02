@@ -241,14 +241,14 @@ controls for restoring the prior behavior.
 
 [`39_prepare_heading_relative_spherical_transition_forecasting.ipynb`](notebooks/39_prepare_heading_relative_spherical_transition_forecasting.ipynb)
 materializes every notebook-37 policy frame using magnitude plus sine/cosine
-heading-relative azimuth and elevation for target and missile relative geometry. It
+observer-heading-relative azimuth and elevation for target and missile relative geometry. It
 preserves checksum-linked splits, labels, priority scores, and Cartesian physical truth.
 [`40_train_heading_relative_spherical_transition_six_tcns.ipynb`](notebooks/40_train_heading_relative_spherical_transition_six_tcns.ipynb)
 then trains a checkpoint-isolated coordinate ablation of notebook 38 exclusively from those
-prepared spherical inputs. Every directed graph edge uses its source aircraft or missile's
-horizontal velocity heading. Cartesian states are reconstructed only for exact
-closing-speed, closest-approach, energy, and trajectory metrics, which remain directly
-comparable with notebook 38.
+prepared spherical inputs. Every input and directed graph-edge angle uses the observer
+aircraft's horizontal velocity heading as its single reference. Cartesian states are
+reconstructed only for exact closing-speed, closest-approach, energy, and trajectory metrics,
+which remain directly comparable with notebook 38.
 
 ## F-16 scripted-manoeuvre video
 

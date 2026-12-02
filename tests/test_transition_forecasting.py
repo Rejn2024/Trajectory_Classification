@@ -133,12 +133,12 @@ def test_transition_model_and_loss_reach_all_six_tcns(transition_data):
     )
 
 
-def test_heading_relative_spherical_features_are_cyclic_and_source_relative():
+def test_heading_relative_spherical_features_are_cyclic_and_reference_relative():
     vectors = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0], [1.0, 0.0, 0.0]])
-    source_velocity = torch.tensor(
+    reference_velocity = torch.tensor(
         [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
     )
-    actual = gnn.heading_relative_spherical_features(vectors, source_velocity)
+    actual = gnn.heading_relative_spherical_features(vectors, reference_velocity)
     expected = torch.tensor(
         [
             [1.0, 0.0, 1.0, 0.0, 1.0],
@@ -166,6 +166,15 @@ def test_spherical_preparation_preserves_supervision(transition_data, spherical_
     assert converted.features.shape == (len(source.features), spherical.POLICY_FEATURES)
     assert converted.manifest["data_contract"] == spherical.DATA_CONTRACT
     assert converted.manifest["coordinate_transform"]["scope"].startswith("all source frames")
+    assert converted.manifest["coordinate_transform"]["reference"].startswith(
+        "observer aircraft heading"
+    )
+    assert spherical.FEATURE_NAMES[7:9] == (
+        "observer_heading_reference_sin",
+        "observer_heading_reference_cos",
+    )
+    np.testing.assert_array_equal(converted.features[:, 7], 0.0)
+    np.testing.assert_array_equal(converted.features[:, 8], 1.0)
     np.testing.assert_array_equal(converted.anchors, source.anchors)
     np.testing.assert_array_equal(converted.motion_targets, source.motion_targets)
     np.testing.assert_array_equal(converted.skill_targets, source.skill_targets)
@@ -204,13 +213,34 @@ def test_heading_spherical_transition_model_and_contract(
     source = torch.from_numpy(
         np.asarray(transition_data.features[transition_data.anchors[ids]], dtype=np.float32)
     )
-    torch.testing.assert_close(raw[:, :15], source[:, :15], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, :7], source[:, :7], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, 7], torch.zeros_like(raw[:, 7]))
+    torch.testing.assert_close(raw[:, 8], torch.ones_like(raw[:, 8]))
+    torch.testing.assert_close(raw[:, 9:15], source[:, 9:15], atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(raw[:, 18], source[:, 18], atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(raw[:, 87:114], source[:, 87:114], atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(friendly, source[:, 19:47].reshape(-1, 4, 7), atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(hostile, source[:, 47:87].reshape(-1, 4, 10), atol=2e-5, rtol=2e-5)
     edge_geometry = model._edge_geometry(raw, friendly, hostile)
     assert edge_geometry.shape == (len(batch["inputs"]), len(model.sources), 20)
+    positions, velocities = model._world_states(raw, friendly, hostile)
+    observer_reference = velocities[:, :1].expand(-1, len(model.sources), -1)
+    line_of_sight = positions[:, model.destinations] - positions[:, model.sources]
+    relative_velocity = velocities[:, model.destinations] - velocities[:, model.sources]
+    expected_line_of_sight = gnn.heading_relative_spherical_features(
+        line_of_sight, observer_reference
+    )
+    expected_relative_velocity = gnn.heading_relative_spherical_features(
+        relative_velocity, observer_reference
+    )
+    torch.testing.assert_close(edge_geometry[..., :4], expected_line_of_sight[..., 1:])
+    torch.testing.assert_close(edge_geometry[..., 4:6], expected_relative_velocity[..., 1:3])
+    torch.testing.assert_close(edge_geometry[..., 12:14], expected_relative_velocity[..., 3:])
+    expected_bearing_alignment = (line_of_sight * observer_reference).sum(-1) / (
+        torch.linalg.vector_norm(line_of_sight, dim=-1)
+        * torch.linalg.vector_norm(observer_reference, dim=-1)
+    ).clamp_min(1)
+    torch.testing.assert_close(edge_geometry[..., 10], expected_bearing_alignment.clamp(-1, 1))
     torch.testing.assert_close(
         edge_geometry[..., 0:2].square().sum(-1),
         torch.ones_like(edge_geometry[..., 0]),
@@ -234,7 +264,7 @@ def test_heading_spherical_transition_model_and_contract(
     metadata = joint.read_json(run / "run.json")
     assert metadata["model_contract"] == (gnn.HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT)
     assert metadata["edge_geometry"]["features"] == list(gnn.HEADING_SPHERICAL_EDGE_FEATURES)
-    assert "heading-relative spherical" in metadata["edge_geometry"]["coordinate_system"]
+    assert "observer-aircraft-heading-relative" in metadata["edge_geometry"]["coordinate_system"]
     results = gnn.final_evaluation(spherical_transition_data, run, batch_size=32)
     assert "transition" in results
 
@@ -340,6 +370,7 @@ def test_heading_spherical_notebooks_are_clean_and_explicit():
             "converts every 114-field policy frame",
             "sin(\\alpha)",
             "Friendly missile slots gain explicit presence flags",
+            "neutral observer-heading reference",
             "No labels or held-out distributions are refitted",
         ],
     )
@@ -356,7 +387,7 @@ def test_heading_spherical_notebooks_are_clean_and_explicit():
         ],
         [
             "materialized notebook-39 spherical dataset",
-            "source aircraft or missile",
+            "observer aircraft's horizontal heading",
             "does not convert notebook-37 Cartesian policy frames during training",
             "Validation remains unopened",
         ],

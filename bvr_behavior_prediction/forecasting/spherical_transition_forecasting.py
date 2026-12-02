@@ -12,7 +12,7 @@ from bvr_behavior_prediction.rl.observation_features import (
 from .joint_forecasting import HISTORY_STEPS, read_json, sha256, write_json
 from .transition_forecasting import TransitionForecastData
 
-DATA_CONTRACT = "nn-duel-radar-joint-motion-skill-transition-heading-spherical-v1"
+DATA_CONTRACT = "nn-duel-radar-joint-motion-skill-transition-observer-heading-spherical-v2"
 POLICY_FEATURES = 143
 POSITION_SCALE = np.asarray([50_000.0, 50_000.0, 10_000.0], dtype=np.float32)
 AIRCRAFT_VELOCITY_SCALE = 600.0
@@ -41,7 +41,11 @@ def _spherical_names(prefix, include_presence=False):
 
 
 FEATURE_NAMES = tuple(
-    [*SOURCE_NAMES[:9]]
+    [
+        *SOURCE_NAMES[:7],
+        "observer_heading_reference_sin",
+        "observer_heading_reference_cos",
+    ]
     + _spherical_names("target")
     + [SOURCE_NAMES[18]]
     + [
@@ -72,22 +76,22 @@ RADAR_SLICE = slice(116, 139)
 ENERGY_SLICE = slice(139, 143)
 
 
-def heading_relative_spherical_features(vectors, source_velocity):
-    """Return magnitude and sin/cos azimuth/elevation in source-heading axes."""
+def heading_relative_spherical_features(vectors, observer_velocity):
+    """Return magnitude and cyclic angles in observer-aircraft-heading axes."""
     vectors = np.asarray(vectors, dtype=np.float32)
-    source_velocity = np.asarray(source_velocity, dtype=np.float32)
-    if vectors.shape != source_velocity.shape or vectors.shape[-1] != 3:
-        raise ValueError("Expected matching (..., 3) NWU vectors and source velocities")
+    observer_velocity = np.asarray(observer_velocity, dtype=np.float32)
+    if vectors.shape != observer_velocity.shape or vectors.shape[-1] != 3:
+        raise ValueError("Expected matching (..., 3) NWU vectors and observer velocities")
     epsilon = np.finfo(np.float32).eps
-    heading_norm = np.linalg.norm(source_velocity[..., :2], axis=-1)
+    heading_norm = np.linalg.norm(observer_velocity[..., :2], axis=-1)
     heading_cos = np.divide(
-        source_velocity[..., 0],
+        observer_velocity[..., 0],
         np.maximum(heading_norm, epsilon),
         out=np.ones_like(heading_norm),
         where=heading_norm > epsilon,
     )
     heading_sin = np.divide(
-        source_velocity[..., 1],
+        observer_velocity[..., 1],
         np.maximum(heading_norm, epsilon),
         out=np.zeros_like(heading_norm),
         where=heading_norm > epsilon,
@@ -125,9 +129,9 @@ def heading_relative_spherical_features(vectors, source_velocity):
     ).astype(np.float32, copy=False)
 
 
-def _scaled_pair(position, relative_velocity, source_velocity):
-    position_spherical = heading_relative_spherical_features(position, source_velocity)
-    velocity_spherical = heading_relative_spherical_features(relative_velocity, source_velocity)
+def _scaled_pair(position, relative_velocity, observer_velocity):
+    position_spherical = heading_relative_spherical_features(position, observer_velocity)
+    velocity_spherical = heading_relative_spherical_features(relative_velocity, observer_velocity)
     position_spherical[..., 0] /= RANGE_SCALE
     velocity_spherical[..., 0] /= RELATIVE_VELOCITY_SCALE
     return np.concatenate((position_spherical, velocity_spherical), axis=-1)
@@ -143,6 +147,9 @@ def convert_policy_frames(frames):
     ):
         raise ValueError("Expected finite (frames, 114) radar policy observations")
     own_velocity = frames[:, 3:6] * AIRCRAFT_VELOCITY_SCALE
+    own = frames[:, :9].copy()
+    own[:, 7] = 0.0
+    own[:, 8] = 1.0
     position_scale = POSITION_SCALE[None]
 
     target = _scaled_pair(
@@ -173,7 +180,7 @@ def convert_policy_frames(frames):
 
     converted = np.concatenate(
         (
-            frames[:, :9],
+            own,
             target,
             frames[:, 18:19],
             friendly_output.reshape(len(frames), -1),
@@ -220,12 +227,19 @@ def prepare_spherical_dataset(source, output, chunk_size=65_536):
         "policy_feature_count": POLICY_FEATURES,
         "input_contract": (
             "Notebook-37 causal policy frames with every target/friendly/hostile relative "
-            "position and velocity materialized as range/speed plus source-heading-relative "
-            "sin/cos azimuth and elevation; observer skill remains a causal one-hot"
+            "position and velocity materialized as range/speed plus observer-aircraft-heading-"
+            "relative sin/cos azimuth and elevation; absolute own heading is replaced by the "
+            "neutral observer reference and observer skill remains a causal one-hot"
         ),
         "coordinate_transform": {
-            "reference": "observer heading for prepared node inputs",
+            "reference": "observer aircraft heading for every stored angle and bearing",
             "heading": "horizontal projection of observer velocity in world NWU",
+            "own_heading_encoding": {
+                "sin": 0.0,
+                "cos": 1.0,
+                "meaning": "zero angle relative to the observer's own heading",
+            },
+            "radar_angles": "already relative to observer body axes and retained",
             "position_magnitude_scale_m": RANGE_SCALE,
             "velocity_magnitude_scale_mps": RELATIVE_VELOCITY_SCALE,
             "angles": "sine/cosine pairs; zero vectors use neutral zero angles",
