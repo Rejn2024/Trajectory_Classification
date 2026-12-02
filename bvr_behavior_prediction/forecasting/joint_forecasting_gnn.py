@@ -25,6 +25,7 @@ from bvr_behavior_prediction.enemy_missile_models import (
     masked_summary,
 )
 
+from . import spherical_transition_forecasting as spherical_data
 from .joint_forecasting import (
     HISTORY_STEPS,
     HORIZONS,
@@ -43,10 +44,45 @@ SEPARATE_TCN_MODEL_CONTRACT = "joint-motion-skill-hgt-v2-separate-horizon-tcn-v1
 SEPARATE_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill"
 TRANSITION_TCN_MODEL_CONTRACT = "joint-motion-skill-transition-hgt-v2-separate-horizon-tcn-v1"
 TRANSITION_TCN_ARCHITECTURE = "hgt_v2_separate_horizon_tcn_joint_motion_skill_transition"
+HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT = (
+    "joint-motion-skill-transition-hgt-v2-heading-spherical-separate-horizon-tcn-v1"
+)
+HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE = (
+    "hgt_v2_heading_spherical_separate_horizon_tcn_joint_motion_skill_transition"
+)
+HEADING_SPHERICAL_EDGE_FEATURES = (
+    "line_of_sight_azimuth_sin",
+    "line_of_sight_azimuth_cos",
+    "line_of_sight_elevation_sin",
+    "line_of_sight_elevation_cos",
+    "relative_velocity_azimuth_sin",
+    "relative_velocity_azimuth_cos",
+    "distance",
+    "closing_speed",
+    "closest_approach_time",
+    "closest_approach_distance",
+    "bearing_alignment",
+    "relative_speed",
+    "relative_velocity_elevation_sin",
+    "relative_velocity_elevation_cos",
+    "source_kinetic_energy",
+    "source_potential_energy",
+    "source_total_energy",
+    "destination_kinetic_energy",
+    "destination_potential_energy",
+    "destination_total_energy",
+)
 MODEL_CONTRACTS = {
     ARCHITECTURE: MODEL_CONTRACT,
     SEPARATE_TCN_ARCHITECTURE: SEPARATE_TCN_MODEL_CONTRACT,
     TRANSITION_TCN_ARCHITECTURE: TRANSITION_TCN_MODEL_CONTRACT,
+    HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE: (
+        HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT
+    ),
+}
+TRANSITION_ARCHITECTURES = {
+    TRANSITION_TCN_ARCHITECTURE,
+    HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE,
 }
 
 
@@ -112,7 +148,14 @@ def default_training_config(architecture=ARCHITECTURE):
 
 
 class _JointFrameHGT(nn.Module):
-    """Shared HGT-v2 frame encoder for 114 policy fields plus own skill."""
+    """Shared HGT-v2 frame encoder for prepared policy fields plus own skill."""
+
+    EDGE_FEATURES = HGT_THREAT_EDGE_FEATURES
+    EDGE_COORDINATE_SYSTEM = "world-frame Cartesian NWU"
+    OBSERVER_NODE_FEATURES = 35
+    OPPONENT_NODE_FEATURES = 11
+    FRIENDLY_MISSILE_NODE_FEATURES = 7
+    HOSTILE_MISSILE_NODE_FEATURES = 10
 
     def __init__(
         self,
@@ -128,6 +171,7 @@ class _JointFrameHGT(nn.Module):
         threat_prior_strength=1.0,
         missile_distance_floor_m=1000.0,
         missile_distance_power=1.0,
+        policy_features=POLICY_FEATURES,
         mean=None,
         std=None,
     ):
@@ -138,6 +182,7 @@ class _JointFrameHGT(nn.Module):
             ("graph_width", graph_width),
             ("graph_layers", graph_layers),
             ("graph_heads", graph_heads),
+            ("policy_features", policy_features),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -164,7 +209,8 @@ class _JointFrameHGT(nn.Module):
         ):
             raise ValueError("missile_distance_power must be finite and nonnegative")
 
-        input_features = POLICY_FEATURES + num_classes
+        self.policy_features = policy_features
+        input_features = policy_features + num_classes
         mean = torch.zeros(input_features) if mean is None else torch.as_tensor(mean)
         std = torch.ones(input_features) if std is None else torch.as_tensor(std)
         if (
@@ -189,16 +235,20 @@ class _JointFrameHGT(nn.Module):
 
         # The observer gets its complete state, incoming flag, radar state,
         # energies, and causal own-skill one-hot. Every prepared input is used.
-        self.observer = nn.Sequential(nn.Linear(35 + num_classes, graph_width), nn.GELU())
-        self.opponent = nn.Sequential(nn.Linear(11, graph_width), nn.GELU())
+        self.observer = nn.Sequential(
+            nn.Linear(self.OBSERVER_NODE_FEATURES + num_classes, graph_width), nn.GELU()
+        )
+        self.opponent = nn.Sequential(
+            nn.Linear(self.OPPONENT_NODE_FEATURES, graph_width), nn.GELU()
+        )
         self.friendly_missile = nn.Sequential(
-            nn.Linear(7, graph_width),
+            nn.Linear(self.FRIENDLY_MISSILE_NODE_FEATURES, graph_width),
             nn.GELU(),
             nn.Linear(graph_width, graph_width),
             nn.GELU(),
         )
         self.hostile_missile = nn.Sequential(
-            nn.Linear(10, graph_width),
+            nn.Linear(self.HOSTILE_MISSILE_NODE_FEATURES, graph_width),
             nn.GELU(),
             nn.Linear(graph_width, graph_width),
             nn.GELU(),
@@ -217,13 +267,14 @@ class _JointFrameHGT(nn.Module):
         self.register_buffer("sources", torch.tensor(sources))
         self.register_buffer("destinations", torch.tensor(destinations))
         self.register_buffer("relations", torch.tensor(relations))
+        self.edge_feature_names = tuple(self.EDGE_FEATURES)
         self.messages = nn.ModuleList(
             [
                 _HGTBlock(
                     graph_width,
                     graph_heads,
                     dropout,
-                    edge_features=len(HGT_THREAT_EDGE_FEATURES),
+                    edge_features=len(self.edge_feature_names),
                     relation_family_gates=True,
                 )
                 for _ in range(graph_layers)
@@ -232,7 +283,7 @@ class _JointFrameHGT(nn.Module):
         initial = threat_prior_strength + math.log(-math.expm1(-threat_prior_strength))
         self.threat_prior_raw_strength = nn.Parameter(torch.full((graph_heads,), initial))
         self.threat_prior = nn.Sequential(
-            nn.Linear(len(HGT_THREAT_EDGE_FEATURES), 32),
+            nn.Linear(len(self.edge_feature_names), 32),
             nn.GELU(),
             nn.Linear(32, graph_heads),
         )
@@ -271,7 +322,7 @@ class _JointFrameHGT(nn.Module):
                 raw[:, 18:19],
                 raw[:, 87:110],
                 raw[:, 110:112],
-                raw[:, POLICY_FEATURES:],
+                raw[:, self.policy_features :],
             ),
             -1,
         )
@@ -719,6 +770,253 @@ class JointForecastHGTTransitionSeparateHorizonTCN(JointForecastHGTSeparateHoriz
         super().__init__(predict_transition=True, **options)
 
 
+def heading_relative_spherical_features(vectors, source_velocity):
+    """Encode NWU vectors as magnitude and cyclic angles about source heading.
+
+    Heading is the source velocity projected into the North/West plane.  The
+    returned fields are magnitude, sin/cos azimuth, then sin/cos elevation.
+    Zero-magnitude vectors use the neutral direction (azimuth=elevation=0).
+    """
+    if vectors.shape != source_velocity.shape or vectors.shape[-1] != 3:
+        raise ValueError("Expected matching (..., 3) NWU vectors and source velocities")
+    vectors = vectors.float()
+    source_velocity = source_velocity.float()
+    epsilon = torch.finfo(vectors.dtype).eps
+
+    heading_norm = torch.linalg.vector_norm(source_velocity[..., :2], dim=-1)
+    heading_cos = torch.where(
+        heading_norm > epsilon,
+        source_velocity[..., 0] / heading_norm.clamp_min(epsilon),
+        torch.ones_like(heading_norm),
+    )
+    heading_sin = torch.where(
+        heading_norm > epsilon,
+        source_velocity[..., 1] / heading_norm.clamp_min(epsilon),
+        torch.zeros_like(heading_norm),
+    )
+    forward = vectors[..., 0] * heading_cos + vectors[..., 1] * heading_sin
+    lateral = -vectors[..., 0] * heading_sin + vectors[..., 1] * heading_cos
+    horizontal = torch.sqrt(forward.square() + lateral.square())
+    magnitude = torch.sqrt(horizontal.square() + vectors[..., 2].square())
+
+    azimuth_sin = torch.where(
+        horizontal > epsilon,
+        lateral / horizontal.clamp_min(epsilon),
+        torch.zeros_like(horizontal),
+    )
+    azimuth_cos = torch.where(
+        horizontal > epsilon,
+        forward / horizontal.clamp_min(epsilon),
+        torch.ones_like(horizontal),
+    )
+    elevation_sin = torch.where(
+        magnitude > epsilon,
+        vectors[..., 2] / magnitude.clamp_min(epsilon),
+        torch.zeros_like(magnitude),
+    )
+    elevation_cos = torch.where(
+        magnitude > epsilon,
+        horizontal / magnitude.clamp_min(epsilon),
+        torch.ones_like(magnitude),
+    )
+    return torch.stack((magnitude, azimuth_sin, azimuth_cos, elevation_sin, elevation_cos), dim=-1)
+
+
+def heading_relative_cartesian(spherical, source_velocity):
+    """Invert heading-relative magnitude/sin/cos angles into world NWU vectors."""
+    if spherical.shape[:-1] != source_velocity.shape[:-1] or (
+        spherical.shape[-1] != 5 or source_velocity.shape[-1] != 3
+    ):
+        raise ValueError("Expected matching (..., 5) spherical and (..., 3) heading inputs")
+    spherical = spherical.float()
+    source_velocity = source_velocity.float()
+    epsilon = torch.finfo(spherical.dtype).eps
+    heading_norm = torch.linalg.vector_norm(source_velocity[..., :2], dim=-1)
+    heading_cos = torch.where(
+        heading_norm > epsilon,
+        source_velocity[..., 0] / heading_norm.clamp_min(epsilon),
+        torch.ones_like(heading_norm),
+    )
+    heading_sin = torch.where(
+        heading_norm > epsilon,
+        source_velocity[..., 1] / heading_norm.clamp_min(epsilon),
+        torch.zeros_like(heading_norm),
+    )
+    magnitude = spherical[..., 0]
+    horizontal = magnitude * spherical[..., 4]
+    forward = horizontal * spherical[..., 2]
+    lateral = horizontal * spherical[..., 1]
+    north = forward * heading_cos - lateral * heading_sin
+    west = forward * heading_sin + lateral * heading_cos
+    up = magnitude * spherical[..., 3]
+    return torch.stack((north, west, up), dim=-1)
+
+
+class JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN(
+    JointForecastHGTTransitionSeparateHorizonTCN
+):
+    """Transition-aware six-TCN model with heading-relative spherical geometry."""
+
+    EDGE_FEATURES = HEADING_SPHERICAL_EDGE_FEATURES
+    EDGE_COORDINATE_SYSTEM = (
+        "heading-relative spherical node and edge line-of-sight/relative-velocity geometry"
+    )
+    OPPONENT_NODE_FEATURES = 12
+    FRIENDLY_MISSILE_NODE_FEATURES = 10
+    HOSTILE_MISSILE_NODE_FEATURES = 13
+
+    def _decode_rows(self, frames):
+        if frames.ndim != 2 or frames.shape[1] != self.input_features:
+            raise ValueError(f"Expected normalized (frames, {self.input_features}) input features")
+        if self.policy_features != spherical_data.POLICY_FEATURES:
+            raise ValueError("Heading-spherical architecture requires notebook-39 inputs")
+        prepared = frames.float() * self.feature_std + self.feature_mean
+        own = prepared[:, spherical_data.OWN_SLICE]
+        opponent_geometry = prepared[:, spherical_data.TARGET_SLICE]
+        friendly_prepared = prepared[:, spherical_data.FRIENDLY_SLICE].reshape(-1, 4, 11)
+        hostile_prepared = prepared[:, spherical_data.HOSTILE_SLICE].reshape(-1, 4, 13)
+        radar = prepared[:, spherical_data.RADAR_SLICE]
+        energy_features = prepared[:, spherical_data.ENERGY_SLICE]
+        skills = prepared[:, self.policy_features :]
+        friendly_present = friendly_prepared[..., 0] > 0.5
+        hostile_present = hostile_prepared[..., 0] > 0.5
+        friendly_geometry = friendly_prepared[..., 1:]
+        hostile_geometry = hostile_prepared[..., 1:11]
+        observer_features = torch.cat(
+            (
+                own,
+                prepared[:, spherical_data.INCOMING_INDEX : spherical_data.INCOMING_INDEX + 1],
+                radar,
+                energy_features[:, :2],
+                skills,
+            ),
+            -1,
+        )
+        opponent_features = torch.cat((opponent_geometry, energy_features[:, 2:]), -1)
+        aircraft = torch.stack(
+            (self.observer(observer_features), self.opponent(opponent_features)), 1
+        )
+        missiles = torch.cat(
+            (
+                self.friendly_missile(friendly_geometry),
+                self.hostile_missile(hostile_prepared),
+            ),
+            1,
+        )
+        nodes = torch.cat((aircraft, missiles), 1)
+        present = torch.cat(
+            (torch.ones_like(friendly_present[:, :2]), friendly_present, hostile_present), -1
+        )
+        nodes = (nodes + self.role(self.roles).to(nodes.dtype)) * present.unsqueeze(-1)
+
+        own_velocity = own[:, 3:6] * 600
+        repeated_heading = own_velocity[:, None].expand(-1, 4, -1)
+        position_scale = prepared.new_tensor([50000, 50000, 10000])
+        opponent_position = heading_relative_cartesian(
+            torch.cat((opponent_geometry[:, :1] * 50000, opponent_geometry[:, 1:5]), -1),
+            own_velocity,
+        )
+        opponent_relative_velocity = heading_relative_cartesian(
+            torch.cat((opponent_geometry[:, 5:6] * 1200, opponent_geometry[:, 6:]), -1),
+            own_velocity,
+        )
+        friendly_position = heading_relative_cartesian(
+            torch.cat((friendly_geometry[..., :1] * 50000, friendly_geometry[..., 1:5]), -1),
+            repeated_heading,
+        )
+        friendly_velocity = heading_relative_cartesian(
+            torch.cat((friendly_geometry[..., 5:6] * 1200, friendly_geometry[..., 6:]), -1),
+            repeated_heading,
+        )
+        hostile_position = heading_relative_cartesian(
+            torch.cat((hostile_geometry[..., :1] * 50000, hostile_geometry[..., 1:5]), -1),
+            repeated_heading,
+        )
+        hostile_velocity = heading_relative_cartesian(
+            torch.cat((hostile_geometry[..., 5:6] * 1200, hostile_geometry[..., 6:]), -1),
+            repeated_heading,
+        )
+
+        raw = prepared.new_zeros((len(prepared), POLICY_FEATURES + skills.shape[1]))
+        raw[:, :9] = own
+        raw[:, 9:12] = opponent_position / position_scale
+        raw[:, 12:15] = opponent_relative_velocity / 600
+        raw[:, 15] = opponent_geometry[:, 0]
+        raw[:, 16:18] = opponent_geometry[:, 1:3]
+        raw[:, 18] = prepared[:, spherical_data.INCOMING_INDEX]
+        raw[:, 87:110] = radar
+        raw[:, 110:114] = energy_features
+        raw[:, POLICY_FEATURES:] = skills
+
+        friendly = prepared.new_zeros((len(prepared), 4, 7))
+        friendly[..., :3] = friendly_position / position_scale
+        friendly[..., 3:6] = friendly_velocity / 1200
+        friendly[..., 6] = friendly_geometry[..., 0]
+        friendly *= friendly_present.unsqueeze(-1)
+
+        hostile = prepared.new_zeros((len(prepared), 4, 10))
+        hostile[..., 0] = hostile_prepared[..., 0]
+        hostile[..., 1:4] = hostile_position / position_scale
+        hostile[..., 4:7] = hostile_velocity / 1200
+        hostile[..., 7] = hostile_geometry[..., 0]
+        hostile[..., 8:10] = hostile_prepared[..., 11:13]
+        hostile *= hostile_present.unsqueeze(-1)
+        return raw, friendly, hostile, nodes, present
+
+    def _edge_geometry(self, raw, friendly, hostile):
+        positions, velocities = self._world_states(raw, friendly, hostile)
+        source_velocity = velocities[:, self.sources]
+        line_of_sight = positions[:, self.destinations] - positions[:, self.sources]
+        relative_velocity = velocities[:, self.destinations] - source_velocity
+        line_of_sight_spherical = heading_relative_spherical_features(
+            line_of_sight, source_velocity
+        )
+        relative_velocity_spherical = heading_relative_spherical_features(
+            relative_velocity, source_velocity
+        )
+
+        distance = line_of_sight_spherical[..., 0]
+        relative_speed = relative_velocity_spherical[..., 0]
+        closing = -(line_of_sight * relative_velocity).sum(-1) / distance.clamp_min(1)
+        speed_square = relative_velocity.square().sum(-1)
+        approach_time = (
+            -(line_of_sight * relative_velocity).sum(-1) / speed_square.clamp_min(1)
+        ).clamp(min=0, max=self.threat_cpa_horizon_s)
+        approach_distance = torch.linalg.vector_norm(
+            line_of_sight + approach_time.unsqueeze(-1) * relative_velocity, dim=-1
+        )
+        bearing_alignment = (line_of_sight * source_velocity).sum(-1) / (
+            distance * torch.linalg.vector_norm(source_velocity, dim=-1)
+        ).clamp_min(1)
+        bearing_alignment = bearing_alignment.clamp(-1, 1)
+
+        observer_altitude = raw[:, None, 6] * 10000
+        altitude = observer_altitude + positions[:, :, 2]
+        kinetic = 0.5 * velocities.square().sum(-1)
+        potential = 9.80665 * altitude
+        energy = torch.stack((kinetic, potential, kinetic + potential), -1) / 1e6
+        geometry = torch.stack(
+            (
+                line_of_sight_spherical[..., 1],
+                line_of_sight_spherical[..., 2],
+                line_of_sight_spherical[..., 3],
+                line_of_sight_spherical[..., 4],
+                relative_velocity_spherical[..., 1],
+                relative_velocity_spherical[..., 2],
+                distance / 50000,
+                closing / 1200,
+                approach_time / self.threat_cpa_horizon_s,
+                approach_distance / 50000,
+                bearing_alignment,
+                relative_speed / 1200,
+                relative_velocity_spherical[..., 3],
+                relative_velocity_spherical[..., 4],
+            ),
+            -1,
+        )
+        return torch.cat((geometry, energy[:, self.sources], energy[:, self.destinations]), dim=-1)
+
+
 def model_configuration(config):
     if config.get("architecture") not in MODEL_CONTRACTS:
         raise ValueError(f"Unknown joint forecasting architecture: {config.get('architecture')}")
@@ -742,17 +1040,29 @@ def model_configuration(config):
 def make_model(config, data):
     if not isinstance(data, JointForecastData):
         raise TypeError("Expected notebook-33 joint forecasting data")
+    is_spherical_data = data.manifest.get("data_contract") == spherical_data.DATA_CONTRACT
+    spherical_architecture = (
+        config.get("architecture") == HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE
+    )
+    if spherical_architecture != is_spherical_data:
+        raise ValueError(
+            "Heading-spherical architecture and notebook-39 prepared data must be used together"
+        )
     options = model_configuration(config)
     model_type = {
         ARCHITECTURE: JointForecastHGTHorizonTCN,
         SEPARATE_TCN_ARCHITECTURE: JointForecastHGTSeparateHorizonTCN,
         TRANSITION_TCN_ARCHITECTURE: JointForecastHGTTransitionSeparateHorizonTCN,
+        HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE: (
+            JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN
+        ),
     }[config["architecture"]]
     return model_type(
         **options,
         num_classes=len(data.classes),
         num_intents=len(data.intent_classes),
         skill_hierarchy=data.manifest["skill_hierarchy"],
+        policy_features=data.features.shape[1],
         mean=data.mean,
         std=data.std,
     )
@@ -1970,9 +2280,15 @@ def train_model(
     config = {**default_training_config(architecture), **overrides}
     config["tcn_dilations"] = list(config["tcn_dilations"])
     _validate_training_config(config)
-    transition_architecture = architecture == TRANSITION_TCN_ARCHITECTURE
+    transition_architecture = architecture in TRANSITION_ARCHITECTURES
     if transition_architecture and not hasattr(data, "transition_targets"):
         raise ValueError("Transition architecture requires notebook-37 prepared data")
+    is_spherical_data = data.manifest.get("data_contract") == spherical_data.DATA_CONTRACT
+    spherical_architecture = architecture == HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE
+    if spherical_architecture != is_spherical_data:
+        raise ValueError(
+            "Heading-spherical architecture and notebook-39 prepared data must be used together"
+        )
     if config["sampling_strategy"] == "mixed_priority" and not hasattr(
         data, "priority_sampling_scores"
     ):
@@ -2022,6 +2338,15 @@ def train_model(
         "model_contract": MODEL_CONTRACTS[architecture],
         "architecture": architecture,
         "model": model_configuration(config),
+        "edge_geometry": {
+            "coordinate_system": model.EDGE_COORDINATE_SYSTEM,
+            "features": list(model.edge_feature_names),
+            "angle_encoding": (
+                "sine/cosine pairs"
+                if architecture == HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE
+                else "not applicable"
+            ),
+        },
         "training": config,
         "parameter_count": sum(parameter.numel() for parameter in model.parameters()),
         "data_manifest_sha256": sha256(data.directory / "manifest.json"),
@@ -2424,7 +2749,7 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
         run / "selection.json",
         *[run / f"predictions_{split}.npz" for split in SPLITS],
     ]
-    has_transition = metadata.get("architecture") == TRANSITION_TCN_ARCHITECTURE
+    has_transition = metadata.get("architecture") in TRANSITION_ARCHITECTURES
     if has_transition:
         required.extend(
             (

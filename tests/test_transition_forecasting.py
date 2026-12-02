@@ -5,9 +5,11 @@ import json
 
 import numpy as np
 import pytest
+import torch
 
 from bvr_behavior_prediction.forecasting import joint_forecasting as joint
 from bvr_behavior_prediction.forecasting import joint_forecasting_gnn as gnn
+from bvr_behavior_prediction.forecasting import spherical_transition_forecasting as spherical
 from bvr_behavior_prediction.forecasting import transition_forecasting as transition
 from tests.test_joint_forecasting import ROOT, _corpus
 
@@ -21,6 +23,13 @@ def transition_data(tmp_path_factory):
     joint.prepare_dataset(ROOT, base, corpus)
     transition.prepare_transition_dataset(ROOT, base, prepared)
     return transition.TransitionForecastData(prepared)
+
+
+@pytest.fixture(scope="module")
+def spherical_transition_data(transition_data, tmp_path_factory):
+    prepared = tmp_path_factory.mktemp("joint-transition-spherical")
+    spherical.prepare_spherical_dataset(transition_data.directory, prepared, chunk_size=17)
+    return spherical.SphericalTransitionForecastData(prepared)
 
 
 def small_config(**overrides):
@@ -124,6 +133,112 @@ def test_transition_model_and_loss_reach_all_six_tcns(transition_data):
     )
 
 
+def test_heading_relative_spherical_features_are_cyclic_and_source_relative():
+    vectors = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0], [1.0, 0.0, 0.0]])
+    source_velocity = torch.tensor(
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    )
+    actual = gnn.heading_relative_spherical_features(vectors, source_velocity)
+    expected = torch.tensor(
+        [
+            [1.0, 0.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0],
+            [2.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, -1.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(actual[:, 1:3].square().sum(-1), torch.ones(4))
+    torch.testing.assert_close(actual[:, 3:5].square().sum(-1), torch.ones(4))
+
+    vector = torch.tensor([[3.0, 4.0, 2.0]])
+    heading = torch.tensor([[5.0, 1.0, 0.0]])
+    quarter_turn_vector = torch.tensor([[-4.0, 3.0, 2.0]])
+    quarter_turn_heading = torch.tensor([[-1.0, 5.0, 0.0]])
+    torch.testing.assert_close(
+        gnn.heading_relative_spherical_features(vector, heading),
+        gnn.heading_relative_spherical_features(quarter_turn_vector, quarter_turn_heading),
+    )
+
+
+def test_spherical_preparation_preserves_supervision(transition_data, spherical_transition_data):
+    source, converted = transition_data, spherical_transition_data
+    assert converted.features.shape == (len(source.features), spherical.POLICY_FEATURES)
+    assert converted.manifest["data_contract"] == spherical.DATA_CONTRACT
+    assert converted.manifest["coordinate_transform"]["scope"].startswith("all source frames")
+    np.testing.assert_array_equal(converted.anchors, source.anchors)
+    np.testing.assert_array_equal(converted.motion_targets, source.motion_targets)
+    np.testing.assert_array_equal(converted.skill_targets, source.skill_targets)
+    np.testing.assert_array_equal(converted.transition_targets, source.transition_targets)
+    np.testing.assert_array_equal(
+        converted.priority_sampling_scores, source.priority_sampling_scores
+    )
+    assert converted.history(converted.indices["train"][:2]).shape[-1] == (
+        spherical.POLICY_FEATURES + len(converted.classes)
+    )
+    with pytest.raises(ValueError, match="notebook-39"):
+        gnn.make_model(
+            small_config(architecture=gnn.HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE),
+            source,
+        )
+    with pytest.raises(ValueError, match="notebook-39"):
+        gnn.make_model(small_config(), converted)
+
+
+def test_heading_spherical_transition_model_and_contract(
+    transition_data, spherical_transition_data, tmp_path
+):
+    config = small_config(
+        architecture=gnn.HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE,
+        evaluate_train_split=False,
+    )
+    model = gnn.make_model(config, spherical_transition_data)
+    assert isinstance(model, gnn.JointForecastHGTHeadingSphericalTransitionSeparateHorizonTCN)
+    assert model.edge_feature_names == gnn.HEADING_SPHERICAL_EDGE_FEATURES
+    assert model.opponent[0].in_features == 12
+    assert model.friendly_missile[0].in_features == 10
+    assert model.hostile_missile[0].in_features == 13
+    ids = spherical_transition_data.indices["train"][:8]
+    batch = spherical_transition_data.batch(ids)
+    raw, friendly, hostile, _, _ = model._decode_rows(batch["inputs"][:, -1])
+    source = torch.from_numpy(
+        np.asarray(transition_data.features[transition_data.anchors[ids]], dtype=np.float32)
+    )
+    torch.testing.assert_close(raw[:, :15], source[:, :15], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, 18], source[:, 18], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, 87:114], source[:, 87:114], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(friendly, source[:, 19:47].reshape(-1, 4, 7), atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(hostile, source[:, 47:87].reshape(-1, 4, 10), atol=2e-5, rtol=2e-5)
+    edge_geometry = model._edge_geometry(raw, friendly, hostile)
+    assert edge_geometry.shape == (len(batch["inputs"]), len(model.sources), 20)
+    torch.testing.assert_close(
+        edge_geometry[..., 0:2].square().sum(-1),
+        torch.ones_like(edge_geometry[..., 0]),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    torch.testing.assert_close(
+        edge_geometry[..., 2:4].square().sum(-1),
+        torch.ones_like(edge_geometry[..., 0]),
+        atol=1e-6,
+        rtol=1e-6,
+    )
+    outputs = model(batch["inputs"])
+    assert outputs["motion"].shape == (len(batch["inputs"]), 3, 6)
+    assert outputs["transition_logits"].shape == (len(batch["inputs"]), 3)
+    assert all(torch.isfinite(value).all() for value in outputs.values())
+
+    run = tmp_path / "heading-spherical-run"
+    history = gnn.train_model(spherical_transition_data, run, config, device="cpu")
+    assert np.isfinite(history.test_selection_score).all()
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["model_contract"] == (gnn.HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT)
+    assert metadata["edge_geometry"]["features"] == list(gnn.HEADING_SPHERICAL_EDGE_FEATURES)
+    assert "heading-relative spherical" in metadata["edge_geometry"]["coordinate_system"]
+    results = gnn.final_evaluation(spherical_transition_data, run, batch_size=32)
+    assert "transition" in results
+
+
 def test_transition_training_reports_and_reloads(transition_data, tmp_path):
     run = tmp_path / "run"
     history = gnn.train_model(
@@ -208,5 +323,41 @@ def test_transition_notebooks_are_clean_and_explicit():
             "Validation remains unopened",
             "1.5625x",
             "15-35% shorter average epochs",
+        ],
+    )
+
+
+def test_heading_spherical_notebooks_are_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT / "notebooks/39_prepare_heading_relative_spherical_transition_forecasting.ipynb",
+        [
+            "prepare_spherical_dataset",
+            "SphericalTransitionForecastData",
+            "BVR_JOINT_TRANSITION_FORECAST_DATA",
+            "latest_dataset.json",
+        ],
+        [
+            "converts every 114-field policy frame",
+            "sin(\\alpha)",
+            "Friendly missile slots gain explicit presence flags",
+            "No labels or held-out distributions are refitted",
+        ],
+    )
+    _assert_clean_notebook(
+        ROOT / "notebooks/40_train_heading_relative_spherical_transition_six_tcns.ipynb",
+        [
+            "HEADING_SPHERICAL_TRANSITION_TCN_ARCHITECTURE",
+            "HEADING_SPHERICAL_TRANSITION_TCN_MODEL_CONTRACT",
+            "HEADING_SPHERICAL_EDGE_FEATURES",
+            "SphericalTransitionForecastData",
+            "BVR_JOINT_SPHERICAL_TRANSITION_FORECAST_DATA",
+            '"sampling_strategy": "mixed_priority"',
+            "progress_callback=epoch_output",
+        ],
+        [
+            "materialized notebook-39 spherical dataset",
+            "source aircraft or missile",
+            "does not convert notebook-37 Cartesian policy frames during training",
+            "Validation remains unopened",
         ],
     )
