@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from bvr_behavior_prediction.forecasting import absolute_bearing_transition_forecasting as absolute
 from bvr_behavior_prediction.forecasting import joint_forecasting as joint
 from bvr_behavior_prediction.forecasting import joint_forecasting_gnn as gnn
 from bvr_behavior_prediction.forecasting import spherical_transition_forecasting as spherical
@@ -30,6 +31,13 @@ def spherical_transition_data(transition_data, tmp_path_factory):
     prepared = tmp_path_factory.mktemp("joint-transition-spherical")
     spherical.prepare_spherical_dataset(transition_data.directory, prepared, chunk_size=17)
     return spherical.SphericalTransitionForecastData(prepared)
+
+
+@pytest.fixture(scope="module")
+def absolute_transition_data(transition_data, tmp_path_factory):
+    prepared = tmp_path_factory.mktemp("joint-transition-absolute-bearing")
+    absolute.prepare_absolute_bearing_dataset(transition_data.directory, prepared, chunk_size=17)
+    return absolute.AbsoluteBearingTransitionForecastData(prepared)
 
 
 def small_config(**overrides):
@@ -269,6 +277,148 @@ def test_heading_spherical_transition_model_and_contract(
     assert "transition" in results
 
 
+def test_absolute_bearing_log_transforms_and_altitudes(transition_data, absolute_transition_data):
+    source, converted = transition_data, absolute_transition_data
+    assert converted.features.shape == (len(source.features), absolute.POLICY_FEATURES)
+    assert converted.manifest["data_contract"] == absolute.DATA_CONTRACT
+    transform = converted.manifest["coordinate_transform"]
+    assert transform["bearing_reference"].startswith("absolute north")
+    assert transform["range_transform"] == "log(1 + range_m / range_scale_m)"
+    assert transform["speed_transform"] == "log(1 + speed_mps / speed_scale_mps)"
+    assert transform["altitude_scale_m"] == pytest.approx(10_000)
+
+    values = np.asarray(source.features)
+    prepared = np.asarray(converted.features)
+    target_altitude = absolute.FEATURE_NAMES.index("target_absolute_altitude")
+    friendly_altitude = absolute.FEATURE_NAMES.index("friendly_0_absolute_altitude")
+    hostile_altitude = absolute.FEATURE_NAMES.index("hostile_0_absolute_altitude")
+    np.testing.assert_allclose(prepared[:, target_altitude], values[:, 6] + values[:, 11])
+    friendly = values[:, 19:26]
+    friendly_present = np.any(friendly != 0, axis=-1)
+    np.testing.assert_allclose(
+        prepared[:, friendly_altitude],
+        (values[:, 6] + friendly[:, 2]) * friendly_present,
+    )
+    hostile = values[:, 47:57]
+    np.testing.assert_allclose(
+        prepared[:, hostile_altitude],
+        (values[:, 6] + hostile[:, 3]) * hostile[:, 0],
+    )
+
+    target_range = absolute.FEATURE_NAMES.index("target_log_range")
+    target_speed = absolute.FEATURE_NAMES.index("target_log_relative_speed")
+    range_metres = np.linalg.norm(values[:, 9:12] * absolute.POSITION_SCALE, axis=-1)
+    speed_mps = np.linalg.norm(values[:, 12:15] * absolute.AIRCRAFT_VELOCITY_SCALE, axis=-1)
+    np.testing.assert_allclose(
+        prepared[:, target_range], np.log1p(range_metres / 50_000), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        prepared[:, target_speed], np.log1p(speed_mps / 1_200), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        absolute.inverse_log_range(prepared[:, target_range]),
+        range_metres,
+        rtol=1e-6,
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(
+        absolute.inverse_log_speed(prepared[:, target_speed]),
+        speed_mps,
+        rtol=1e-6,
+        atol=1e-4,
+    )
+
+
+def test_absolute_bearing_log_range_model_contract(
+    transition_data, spherical_transition_data, absolute_transition_data, tmp_path
+):
+    defaults = gnn.default_training_config(
+        gnn.ABSOLUTE_BEARING_LOG_RANGE_TRANSITION_TCN_ARCHITECTURE
+    )
+    assert defaults["graph_width"] == 72
+    assert defaults["width"] == 128
+    with pytest.raises(ValueError, match="notebook-41"):
+        gnn.make_model(defaults, transition_data)
+    with pytest.raises(ValueError, match="notebook-41"):
+        gnn.make_model(defaults, spherical_transition_data)
+    default_model = gnn.make_model(defaults, absolute_transition_data)
+    assert default_model.graph_width == 72
+    assert default_model.projection.in_features == 6 * 72 + 2
+    assert default_model.projection.out_features == 128
+    for section in (*default_model.motion_sections, *default_model.skill_sections):
+        assert section.temporal.receptive_field == 61
+        assert [block.convolutions[0].dilation[0] for block in section.temporal.blocks] == [
+            1,
+            2,
+            4,
+            8,
+        ]
+        for block in section.temporal.blocks:
+            assert len(block.convolutions) == 2
+            assert all(
+                convolution.in_channels == convolution.out_channels == 128
+                and convolution.kernel_size == (3,)
+                for convolution in block.convolutions
+            )
+
+    config = small_config(
+        architecture=gnn.ABSOLUTE_BEARING_LOG_RANGE_TRANSITION_TCN_ARCHITECTURE,
+        evaluate_train_split=False,
+    )
+    model = gnn.make_model(config, absolute_transition_data)
+    assert isinstance(
+        model, gnn.JointForecastHGTAbsoluteBearingLogRangeTransitionSeparateHorizonTCN
+    )
+    assert model.edge_feature_names == gnn.ABSOLUTE_BEARING_LOG_RANGE_EDGE_FEATURES
+    assert model.opponent[0].in_features == 13
+    assert model.friendly_missile[0].in_features == 11
+    assert model.hostile_missile[0].in_features == 14
+
+    ids = absolute_transition_data.indices["train"][:8]
+    batch = absolute_transition_data.batch(ids)
+    raw, friendly, hostile, _, _ = model._decode_rows(batch["inputs"][:, -1])
+    source = torch.from_numpy(
+        np.asarray(transition_data.features[transition_data.anchors[ids]], dtype=np.float32)
+    )
+    torch.testing.assert_close(raw[:, :16], source[:, :16], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, 18], source[:, 18], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(raw[:, 87:114], source[:, 87:114], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(friendly, source[:, 19:47].reshape(-1, 4, 7), atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(hostile, source[:, 47:87].reshape(-1, 4, 10), atol=2e-5, rtol=2e-5)
+
+    edge_geometry = model._edge_geometry(raw, friendly, hostile)
+    positions, velocities = model._world_states(raw, friendly, hostile)
+    line_of_sight = positions[:, model.destinations] - positions[:, model.sources]
+    relative_velocity = velocities[:, model.destinations] - velocities[:, model.sources]
+    expected_line_of_sight = gnn.absolute_spherical_features(line_of_sight)
+    expected_relative_velocity = gnn.absolute_spherical_features(relative_velocity)
+    torch.testing.assert_close(edge_geometry[..., :4], expected_line_of_sight[..., 1:])
+    torch.testing.assert_close(
+        edge_geometry[..., 6], torch.log1p(expected_line_of_sight[..., 0] / 50_000)
+    )
+    torch.testing.assert_close(
+        model._edge_range_metres(edge_geometry[..., 6]), expected_line_of_sight[..., 0]
+    )
+    torch.testing.assert_close(
+        edge_geometry[..., 11], torch.log1p(expected_relative_velocity[..., 0] / 1_200)
+    )
+    torch.testing.assert_close(edge_geometry[..., 4:6], expected_relative_velocity[..., 1:3])
+    torch.testing.assert_close(edge_geometry[..., 12:14], expected_relative_velocity[..., 3:])
+
+    outputs = model(batch["inputs"])
+    assert outputs["motion"].shape == (len(batch["inputs"]), 3, 6)
+    assert outputs["transition_logits"].shape == (len(batch["inputs"]), 3)
+    run = tmp_path / "absolute-bearing-run"
+    history = gnn.train_model(absolute_transition_data, run, config, device="cpu")
+    assert np.isfinite(history.test_selection_score).all()
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["model_contract"] == (
+        gnn.ABSOLUTE_BEARING_LOG_RANGE_TRANSITION_TCN_MODEL_CONTRACT
+    )
+    assert metadata["edge_geometry"]["range_encoding"].startswith("log(1 + range")
+    assert metadata["edge_geometry"]["speed_encoding"].startswith("log(1 + speed")
+
+
 def test_transition_training_reports_and_reloads(transition_data, tmp_path):
     run = tmp_path / "run"
     history = gnn.train_model(
@@ -389,6 +539,42 @@ def test_heading_spherical_notebooks_are_clean_and_explicit():
             "materialized notebook-39 spherical dataset",
             "observer aircraft's horizontal heading",
             "does not convert notebook-37 Cartesian policy frames during training",
+            "Validation remains unopened",
+        ],
+    )
+
+
+def test_absolute_bearing_notebooks_are_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT / "notebooks/41_prepare_absolute_bearing_log_range_transition_forecasting.ipynb",
+        [
+            "prepare_absolute_bearing_dataset",
+            "AbsoluteBearingTransitionForecastData",
+            "BVR_JOINT_TRANSITION_FORECAST_DATA",
+            "latest_dataset.json",
+        ],
+        [
+            "materialized 152-field spherical representation",
+            "log(1+r/50{,}000)",
+            "explicit absolute altitude",
+            "Signed closing speed remains linearly scaled",
+        ],
+    )
+    _assert_clean_notebook(
+        ROOT / "notebooks/42_train_absolute_bearing_log_range_six_tcns.ipynb",
+        [
+            "ABSOLUTE_BEARING_LOG_RANGE_TRANSITION_TCN_ARCHITECTURE",
+            "ABSOLUTE_BEARING_LOG_RANGE_TRANSITION_TCN_MODEL_CONTRACT",
+            "ABSOLUTE_BEARING_LOG_RANGE_EDGE_FEATURES",
+            "AbsoluteBearingTransitionForecastData",
+            "BVR_JOINT_ABSOLUTE_BEARING_TRANSITION_FORECAST_DATA",
+            '"sampling_strategy": "mixed_priority"',
+            "progress_callback=epoch_output",
+        ],
+        [
+            "six independent causal TCNs",
+            "Conv1d(128, 128, kernel_size=3)",
+            "receptive field",
             "Validation remains unopened",
         ],
     )

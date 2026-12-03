@@ -250,6 +250,16 @@ aircraft's horizontal velocity heading as its single reference. Cartesian states
 reconstructed only for exact closing-speed, closest-approach, energy, and trajectory metrics,
 which remain directly comparable with notebook 38.
 
+[`41_prepare_absolute_bearing_log_range_transition_forecasting.ipynb`](notebooks/41_prepare_absolute_bearing_log_range_transition_forecasting.ipynb)
+prepares a second isolated coordinate experiment from notebook 37. Position and velocity
+directions use absolute north bearings with sine/cosine encoding; nonnegative range and speed
+magnitudes use invertible `log1p(value / physical_scale)` transforms. Opponent and missile
+altitudes are retained explicitly with linear 10,000 m scaling. The resulting policy frame has
+152 features. [`42_train_absolute_bearing_log_range_six_tcns.ipynb`](notebooks/42_train_absolute_bearing_log_range_six_tcns.ipynb)
+trains the six-TCN transition-aware network with 72-channel graph nodes and a 128-channel frame
+projection. Its documentation describes both causal convolutions in each residual TCN block,
+the dilation schedule, and the resulting receptive field.
+
 ## F-16 scripted-manoeuvre video
 
 The runnable [`f16_scripted_manoeuvre_video.ipynb`](notebooks/f16_scripted_manoeuvre_video.ipynb)
