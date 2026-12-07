@@ -434,3 +434,13 @@ attention with four causal residual convolution blocks covering all 51 frames.
 Its checkpoints and reports have a separate output directory. See the
 [forecasting guide](../docs/nn_duel_skill_forecasting.md#notebook-28-hgt--tcn)
 for settings and reuse.
+
+## Skill-only absolute-bearing forecasting
+
+[43: regularised skill-only HGT + three TCNs](43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb)
+uses the notebook-41 absolute-bearing/log-range dataset but removes every trajectory
+TCN, motion head, motion target, and motion loss. Its three horizon-specific skill
+TCNs use capped effective-number class weights, label smoothing, skill-branch
+dropout, matrix-only AdamW decay, and engagement-balanced 4:1 natural/priority
+sampling. Checkpoint selection maximises validation macro-F1 over rare skills
+defined from training support; the test split is read only during final evaluation.

@@ -10,6 +10,7 @@ import torch
 from bvr_behavior_prediction.forecasting import absolute_bearing_transition_forecasting as absolute
 from bvr_behavior_prediction.forecasting import joint_forecasting as joint
 from bvr_behavior_prediction.forecasting import joint_forecasting_gnn as gnn
+from bvr_behavior_prediction.forecasting import skill_only_forecasting_gnn as skill_only
 from bvr_behavior_prediction.forecasting import spherical_transition_forecasting as spherical
 from bvr_behavior_prediction.forecasting import transition_forecasting as transition
 from tests.test_joint_forecasting import ROOT, _corpus
@@ -578,3 +579,147 @@ def test_absolute_bearing_notebooks_are_clean_and_explicit():
             "Validation remains unopened",
         ],
     )
+
+
+def test_skill_only_model_sampling_and_regularisation(absolute_transition_data):
+    config = skill_only.default_training_config()
+    config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        graph_dropout=0.0,
+        skill_dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        batch_size=8,
+        evaluation_batch_size=32,
+        precision="fp32",
+        evaluation_precision="fp32",
+        cpu_threads=1,
+    )
+    model = skill_only.make_model(config, absolute_transition_data)
+    assert not hasattr(model, "motion_sections")
+    assert len(model.skill_sections) == len(joint.HORIZONS) == 3
+    batch = skill_only.skill_batch(
+        absolute_transition_data, absolute_transition_data.indices["train"][:8]
+    )
+    batch_size = len(batch["inputs"])
+    assert "motion_targets" not in batch
+    outputs = model(batch["inputs"])
+    assert "motion" not in outputs
+    assert outputs["skill_log_probs"].shape == (
+        batch_size,
+        3,
+        len(absolute_transition_data.classes),
+    )
+    assert outputs["transition_logits"].shape == (batch_size, 3)
+
+    class_state = skill_only.fit_effective_number_weighting(absolute_transition_data, config)
+    weights = np.asarray(class_state["weights"])
+    for horizon_weights in weights:
+        present = horizon_weights > 0
+        assert horizon_weights[present].max() / horizon_weights[present].min() <= 3.0 + 1e-8
+    assert class_state["rare_classes"]
+    losses = skill_only.skill_data_loss(
+        outputs,
+        batch,
+        config,
+        gnn.hierarchy_mapping_tensors(absolute_transition_data.manifest["skill_hierarchy"], "cpu"),
+        skill_only._class_weight_tensor(class_state, "cpu"),
+    )
+    losses["total"].backward()
+    assert all(
+        section.temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
+        for section in model.skill_sections
+    )
+
+    batches = skill_only.diverse_skill_minibatches(
+        absolute_transition_data, config, np.random.default_rng(7)
+    )
+    drawn = np.concatenate(batches)
+    training = absolute_transition_data.indices["train"]
+    expected_priority = skill_only.priority_draw_count(absolute_transition_data, config)
+    assert len(drawn) == len(training) + expected_priority
+    unique, counts = np.unique(drawn, return_counts=True)
+    assert set(training).issubset(set(unique))
+    assert counts.max() <= 2
+
+    optimizer = skill_only._optimizer(model, config, torch.device("cpu"))
+    assert optimizer.param_groups[0]["weight_decay"] == pytest.approx(0.03)
+    assert optimizer.param_groups[1]["weight_decay"] == 0
+
+
+def test_skill_only_notebook_is_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT / "notebooks/43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb",
+        [
+            '"trajectory_tcns": 0',
+            '"natural_draw_weight": NATURAL_DRAW_WEIGHT',
+            '"priority_draw_weight": PRIORITY_DRAW_WEIGHT',
+            '"label_smoothing": LABEL_SMOOTHING',
+            '"max_class_weight_ratio": MAX_CLASS_WEIGHT_RATIO',
+            '"skill_dropout": SKILL_DROPOUT',
+            '"weight_decay": WEIGHT_DECAY',
+            '"transition_loss_weight": TRANSITION_LOSS_WEIGHT',
+            "validation_rare_macro_f1",
+            "progress_callback=epoch_output",
+        ],
+        [
+            "no motion TCNs, motion heads",
+            "effective-number class weights",
+            "sampled without replacement within a pass",
+            "validation macro-F1",
+            "test split remains unopened",
+        ],
+    )
+
+
+def test_skill_only_training_selects_on_validation(absolute_transition_data, tmp_path):
+    config = skill_only.default_training_config()
+    config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        graph_dropout=0.0,
+        skill_dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        epochs=1,
+        batch_size=8,
+        evaluation_batch_size=32,
+        evaluation_interval=1,
+        precision="fp32",
+        evaluation_precision="fp32",
+        fused_adamw=False,
+        cpu_threads=1,
+        early_stopping_min_epochs=1,
+        early_stopping_patience=1,
+    )
+    run = tmp_path / "skill-only-run"
+    history = skill_only.train_model(
+        absolute_transition_data,
+        run,
+        config,
+        device="cpu",
+    )
+    assert np.isfinite(history.validation_rare_macro_f1).all()
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["model_contract"] == skill_only.MODEL_CONTRACT
+    assert "validation macro-F1" in metadata["selection"]
+    assert not joint.read_json(run / "training_status.json")["test_accessed"]
+    assert not list((run / "epochs").glob("*motion*"))
+
+    results = skill_only.final_evaluation(
+        absolute_transition_data,
+        run,
+        device="cpu",
+        batch_size=32,
+    )
+    assert set(results) == {"skill", "per_class", "transition", "conditioned_skill"}
+    assert joint.read_json(run / "training_status.json")["test_accessed"]
+    with np.load(run / "predictions_test.npz") as predictions:
+        assert "motion_prediction" not in predictions
+        assert predictions["skill_probabilities"].shape[1:] == (
+            3,
+            len(absolute_transition_data.classes),
+        )
