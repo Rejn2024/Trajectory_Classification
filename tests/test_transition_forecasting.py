@@ -13,6 +13,7 @@ from bvr_behavior_prediction.forecasting import joint_forecasting_gnn as gnn
 from bvr_behavior_prediction.forecasting import skill_only_forecasting_gnn as skill_only
 from bvr_behavior_prediction.forecasting import spherical_transition_forecasting as spherical
 from bvr_behavior_prediction.forecasting import transition_forecasting as transition
+from bvr_behavior_prediction.forecasting import transition_gated_skill_forecasting_gnn as gated
 from tests.test_joint_forecasting import ROOT, _corpus
 
 
@@ -675,6 +676,88 @@ def test_transition_conditioned_skill_weighting_is_normalised_and_reversible():
         skill_only._validate_config(config)
 
 
+def test_transition_gated_mixture_uses_copy_and_destination_limits():
+    current = torch.tensor([[0.8, 0.2]]).log()
+    destination = torch.tensor([[[0.1, 0.9], [0.3, 0.7]]]).log()
+    gate = torch.tensor([[-30.0, 30.0]])
+    probabilities = gated.transition_gated_skill_log_probs(
+        current, destination, gate
+    ).exp()
+    torch.testing.assert_close(probabilities[:, 0], current.exp(), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(
+        probabilities[:, 1], destination[:, 1].exp(), atol=1e-6, rtol=1e-6
+    )
+    torch.testing.assert_close(probabilities.sum(-1), torch.ones(1, 2))
+
+
+def test_transition_gated_model_has_no_trainable_persistent_expert(absolute_transition_data):
+    config = gated.default_training_config()
+    config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        graph_dropout=0.0,
+        skill_dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        batch_size=8,
+        evaluation_batch_size=32,
+        precision="fp32",
+        evaluation_precision="fp32",
+        fused_adamw=False,
+        cpu_threads=1,
+    )
+    gated._validate_config(config)
+    model = gated.make_model(config, absolute_transition_data)
+    assert not hasattr(model, "motion_sections")
+    assert not hasattr(model, "skill_sections")
+    assert not model.trainable_persistent_expert
+    assert not any("persistent" in name for name, _ in model.named_parameters())
+    assert model.horizon_embedding.num_embeddings == len(joint.HORIZONS)
+
+    training = absolute_transition_data.indices["train"]
+    changed = training[(absolute_transition_data.transition_targets[training] == 1).any(axis=1)]
+    assert len(changed)
+    ids = np.concatenate((changed[:4], training[:8]))[:8]
+    batch = gated.skill_batch(absolute_transition_data, ids)
+    outputs = model(batch["inputs"])
+    assert outputs["skill_log_probs"].shape == (
+        len(ids),
+        len(joint.HORIZONS),
+        len(absolute_transition_data.classes),
+    )
+    assert outputs["current_skill_log_probs"].shape == (
+        len(ids),
+        len(absolute_transition_data.classes),
+    )
+    torch.testing.assert_close(
+        outputs["skill_log_probs"].exp().sum(-1),
+        torch.ones(len(ids), len(joint.HORIZONS)),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+
+    class_state = gated.baseline.fit_effective_number_weighting(
+        absolute_transition_data, config
+    )
+    losses = gated.skill_data_loss(
+        outputs,
+        batch,
+        config,
+        gnn.hierarchy_mapping_tensors(
+            absolute_transition_data.manifest["skill_hierarchy"], "cpu"
+        ),
+        gated.baseline._class_weight_tensor(class_state, "cpu"),
+    )
+    assert losses["current_skill"] > 0
+    assert losses["destination_skill"] > 0
+    losses["total"].backward()
+    assert model.current_family_head[-1].weight.grad.abs().sum() > 0
+    assert model.destination_family_head[-1].weight.grad.abs().sum() > 0
+    assert model.transition_gate[-1].weight.grad.abs().sum() > 0
+    assert model.shared_temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
+
+
 def test_skill_only_notebook_is_clean_and_explicit():
     _assert_clean_notebook(
         ROOT / "notebooks/43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb",
@@ -718,6 +801,31 @@ def test_transition_weighted_skill_only_notebook_is_clean_and_explicit():
             "default \\(\\lambda_{\\mathrm{change}}=2.5\\)",
             "Setting it to `1.0` exactly recovers notebook 43's skill loss",
             "controlled ablation of direct",
+            "test split remains unopened",
+        ],
+    )
+
+
+def test_transition_gated_moe_notebook_is_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT / "notebooks/45_train_horizon_conditioned_transition_gated_skill_moe.ipynb",
+        [
+            "BVR_SKILL_MOE_CHANGED_SKILL_LOSS_WEIGHT",
+            '"current_skill_loss_weight": CURRENT_SKILL_LOSS_WEIGHT',
+            '"destination_skill_loss_weight": DESTINATION_SKILL_LOSS_WEIGHT',
+            '"selection_changed_weight": SELECTION_CHANGED_WEIGHT',
+            '"trainable_persistent_experts": 0',
+            "train_current_skill_loss",
+            "train_destination_skill_loss",
+            "validation_selection_score",
+            "final_transition_gated_moe_skill_metrics.png",
+            "progress_callback=epoch_output",
+        ],
+        [
+            "trainable persistent-skill expert is deliberately",
+            "copies a learned current-target-skill distribution",
+            "p(S_{t+h})=(1-q_h)p_0",
+            "single shared causal TCN",
             "test split remains unopened",
         ],
     )
