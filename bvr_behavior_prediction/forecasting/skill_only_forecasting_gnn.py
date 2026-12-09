@@ -79,6 +79,7 @@ def default_training_config():
         "weight_decay": 0.03,
         "gradient_clip": 1.0,
         "label_smoothing": 0.05,
+        "changed_skill_loss_weight": 1.0,
         "intent_loss_weight": 0.25,
         "transition_loss_weight": 0.75,
         "transition_positive_weighting": "none",
@@ -424,6 +425,41 @@ def _equal_horizon_mean(values, valid):
     return (per_horizon * active).sum() / active.sum().clamp_min(1)
 
 
+def transition_conditioned_skill_losses(
+    values,
+    skill_targets,
+    transition_targets,
+    changed_skill_loss_weight,
+):
+    """Return the weighted skill objective and its two unweighted strata.
+
+    The weighted objective multiplies changed-skill examples before normalising
+    by the sum of weights independently at each horizon.  Consequently a weight
+    of one exactly reproduces the notebook-43 skill objective, while larger
+    values increase the gradient contribution of transition destinations without
+    changing the overall loss scale solely because weights were introduced.
+    """
+    if values.shape != skill_targets.shape or transition_targets.shape != skill_targets.shape:
+        raise ValueError("Skill losses, skill targets, and transition targets must align")
+    valid = (skill_targets >= 0) & (transition_targets >= 0)
+    changed = valid & (transition_targets == 1)
+    persistent = valid & (transition_targets == 0)
+    weights = torch.where(
+        changed,
+        values.new_tensor(changed_skill_loss_weight),
+        values.new_ones(()),
+    )
+    weighted_counts = (weights * valid).sum(0)
+    active = weighted_counts > 0
+    per_horizon = (values * weights * valid).sum(0) / weighted_counts.clamp_min(1)
+    weighted = (per_horizon * active).sum() / active.sum().clamp_min(1)
+    return {
+        "skill": weighted,
+        "persistent_skill": _equal_horizon_mean(values, persistent),
+        "changed_skill": _equal_horizon_mean(values, changed),
+    }
+
+
 def skill_data_loss(
     outputs,
     batch,
@@ -444,7 +480,12 @@ def skill_data_loss(
         config["label_smoothing"],
         **settings,
     )
-    skill = _equal_horizon_mean(skill_values, batch["skill_targets"] >= 0)
+    skill_losses = transition_conditioned_skill_losses(
+        skill_values,
+        batch["skill_targets"],
+        batch["transition_targets"],
+        config.get("changed_skill_loss_weight", 1.0),
+    )
     intent_values = nn.functional.cross_entropy(
         outputs["intent_logits"].float().transpose(1, 2),
         batch["intent_targets"],
@@ -464,13 +505,13 @@ def skill_data_loss(
         )
     transition = _equal_horizon_mean(transition_values, transition_valid)
     total = (
-        skill
+        skill_losses["skill"]
         + config["intent_loss_weight"] * intent
         + config["transition_loss_weight"] * transition
     )
     return {
         "total": total,
-        "skill": skill,
+        **skill_losses,
         "intent": intent,
         "transition": transition,
     }
@@ -545,9 +586,9 @@ def evaluate_skill(
     ]
     loss_sums = {
         name: np.zeros(len(HORIZONS), dtype=np.float64)
-        for name in ("skill", "intent", "transition")
+        for name in ("skill", "persistent_skill", "changed_skill", "intent", "transition")
     }
-    loss_counts = {name: np.zeros(len(HORIZONS), dtype=np.int64) for name in loss_sums}
+    loss_counts = {name: np.zeros(len(HORIZONS), dtype=np.float64) for name in loss_sums}
     collected = {name: [] for name in ("skill", "family", "direction", "intent", "transition")}
 
     with torch.inference_mode():
@@ -581,13 +622,25 @@ def evaluate_skill(
                 transition_values = transition_values * torch.where(
                     transition_safe > 0, transition_positive_weights[None], 1
                 )
+            skill_valid = (batch["skill_targets"] >= 0) & (batch["transition_targets"] >= 0)
+            changed_skill = skill_valid & (batch["transition_targets"] == 1)
+            persistent_skill = skill_valid & (batch["transition_targets"] == 0)
+            skill_weights = torch.where(
+                changed_skill,
+                skill_values.new_tensor(config.get("changed_skill_loss_weight", 1.0)),
+                skill_values.new_ones(()),
+            )
             masks = {
-                "skill": batch["skill_targets"] >= 0,
+                "persistent_skill": persistent_skill,
+                "changed_skill": changed_skill,
                 "intent": batch["intent_targets"] >= 0,
                 "transition": batch["transition_targets"] >= 0,
             }
+            loss_sums["skill"] += (skill_values * skill_weights * skill_valid).sum(0).cpu().numpy()
+            loss_counts["skill"] += (skill_weights * skill_valid).sum(0).cpu().numpy()
             for name, values in (
-                ("skill", skill_values),
+                ("persistent_skill", skill_values),
+                ("changed_skill", skill_values),
                 ("intent", intent_values),
                 ("transition", transition_values),
             ):
@@ -802,7 +855,11 @@ def evaluate_skill(
     losses = {}
     for name in loss_sums:
         active = loss_counts[name] > 0
-        losses[name] = float(np.mean(loss_sums[name][active] / loss_counts[name][active]))
+        losses[name] = (
+            float(np.mean(loss_sums[name][active] / loss_counts[name][active]))
+            if active.any()
+            else float("nan")
+        )
     losses["total"] = (
         losses["skill"]
         + config["intent_loss_weight"] * losses["intent"]
@@ -849,6 +906,7 @@ def _validate_config(config):
         "gradient_clip",
         "natural_draw_weight",
         "priority_draw_weight",
+        "changed_skill_loss_weight",
     ):
         value = config[name]
         if (
@@ -1045,9 +1103,11 @@ def train_model(
             "held_out_distribution": "natural and never resampled",
         },
         "training_objective": (
-            "capped effective-number weighted hierarchical skill loss with label smoothing + "
-            "intent_weight * smoothed intent CE + transition_weight * transition BCE; "
-            "AdamW applies L2-style decay only to matrix/tensor weights"
+            "capped effective-number weighted hierarchical skill loss with label smoothing, "
+            "with changed-skill examples multiplied by changed_skill_loss_weight and "
+            "renormalised independently per horizon + intent_weight * smoothed intent CE + "
+            "transition_weight * transition BCE; AdamW applies L2-style decay only to "
+            "matrix/tensor weights"
         ),
         "selection": (
             "Highest validation macro-F1 across training-defined rare skills; exact skill NLL "
@@ -1112,7 +1172,14 @@ def train_model(
     for epoch in range(first_epoch, config["epochs"] + 1):
         started = time.perf_counter()
         model.train()
-        names = ("total", "skill", "intent", "transition")
+        names = (
+            "total",
+            "skill",
+            "persistent_skill",
+            "changed_skill",
+            "intent",
+            "transition",
+        )
         sums = {name: torch.zeros((), device=device) for name in names}
         batches = 0
         for batch_ids in diverse_skill_minibatches(data, config, rng):
@@ -1144,6 +1211,7 @@ def train_model(
         evaluated = epoch % config["evaluation_interval"] == 0 or epoch == config["epochs"]
         validation = train_result = None
         rare_f1 = macro_f1 = validation_nll = transition_f1 = float("nan")
+        persistent_skill_f1 = changed_skill_f1 = float("nan")
         improved = stopped = False
         if evaluated:
             if config["evaluate_train_split"]:
@@ -1173,6 +1241,17 @@ def train_model(
             macro_f1 = float(validation["skill_metrics"].macro_f1.mean())
             validation_nll = float(validation["skill_metrics"].nll.mean())
             transition_f1 = float(validation["transition_metrics"].f1.mean())
+            conditioned = validation["conditioned_skill_metrics"]
+            persistent_values = conditioned.loc[
+                conditioned.condition.eq("persistent"), "exact_skill_macro_f1"
+            ].dropna()
+            changed_values = conditioned.loc[
+                conditioned.condition.eq("transition"), "exact_skill_macro_f1"
+            ].dropna()
+            persistent_skill_f1 = (
+                float(persistent_values.mean()) if len(persistent_values) else float("nan")
+            )
+            changed_skill_f1 = float(changed_values.mean()) if len(changed_values) else float("nan")
             delta = config["selection_min_delta"]
             improved = rare_f1 > best_score + delta or (
                 abs(rare_f1 - best_score) <= delta and validation_nll < best_nll
@@ -1196,6 +1275,8 @@ def train_model(
             "evaluated": evaluated,
             "train_total_loss": means["total"],
             "train_skill_loss": means["skill"],
+            "train_persistent_skill_loss": means["persistent_skill"],
+            "train_changed_skill_loss": means["changed_skill"],
             "train_intent_nll": means["intent"],
             "train_transition_bce": means["transition"],
             "validation_total_loss": validation["losses"]["total"] if evaluated else float("nan"),
@@ -1203,6 +1284,8 @@ def train_model(
             "validation_mean_macro_f1": macro_f1,
             "validation_rare_macro_f1": rare_f1,
             "validation_mean_transition_f1": transition_f1,
+            "validation_persistent_skill_macro_f1": persistent_skill_f1,
+            "validation_changed_skill_macro_f1": changed_skill_f1,
             "learning_rate": optimizer.param_groups[0]["lr"],
             "improved": improved,
             "best_epoch": best_epoch,
@@ -1222,9 +1305,17 @@ def train_model(
             validation["transition_metrics"].to_csv(
                 output / "epochs" / f"epoch_{epoch:03d}_validation_transition.csv", index=False
             )
+            validation["conditioned_skill_metrics"].to_csv(
+                output / "epochs" / f"epoch_{epoch:03d}_validation_skill_by_transition.csv",
+                index=False,
+            )
             if train_result is not None:
                 train_result["skill_metrics"].to_csv(
                     output / "epochs" / f"epoch_{epoch:03d}_train_skill.csv", index=False
+                )
+                train_result["conditioned_skill_metrics"].to_csv(
+                    output / "epochs" / f"epoch_{epoch:03d}_train_skill_by_transition.csv",
+                    index=False,
                 )
         pd.DataFrame(history).to_csv(output / "history.csv", index=False)
         payload = _checkpoint_payload(

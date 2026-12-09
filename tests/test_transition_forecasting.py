@@ -649,6 +649,32 @@ def test_skill_only_model_sampling_and_regularisation(absolute_transition_data):
     assert optimizer.param_groups[1]["weight_decay"] == 0
 
 
+def test_transition_conditioned_skill_weighting_is_normalised_and_reversible():
+    values = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])
+    skill_targets = torch.zeros_like(values, dtype=torch.long)
+    transitions = torch.tensor([[0, 1, 0], [1, 0, 1]])
+    baseline = skill_only.transition_conditioned_skill_losses(
+        values,
+        skill_targets,
+        transitions,
+        changed_skill_loss_weight=1.0,
+    )
+    weighted = skill_only.transition_conditioned_skill_losses(
+        values,
+        skill_targets,
+        transitions,
+        changed_skill_loss_weight=3.0,
+    )
+    assert baseline["skill"] == pytest.approx(3.0)
+    assert weighted["skill"] == pytest.approx((2.5 + 2.5 + 4.5) / 3)
+    assert weighted["persistent_skill"] == pytest.approx(8 / 3)
+    assert weighted["changed_skill"] == pytest.approx(10 / 3)
+    config = skill_only.default_training_config()
+    config["changed_skill_loss_weight"] = 0.0
+    with pytest.raises(ValueError, match="changed_skill_loss_weight"):
+        skill_only._validate_config(config)
+
+
 def test_skill_only_notebook_is_clean_and_explicit():
     _assert_clean_notebook(
         ROOT / "notebooks/43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb",
@@ -669,6 +695,29 @@ def test_skill_only_notebook_is_clean_and_explicit():
             "effective-number class weights",
             "sampled without replacement within a pass",
             "validation macro-F1",
+            "test split remains unopened",
+        ],
+    )
+
+
+def test_transition_weighted_skill_only_notebook_is_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT
+        / "notebooks/44_train_transition_weighted_skill_only_absolute_bearing_three_tcns.ipynb",
+        [
+            "BVR_SKILL_ONLY_CHANGED_SKILL_LOSS_WEIGHT",
+            '"changed_skill_loss_weight": CHANGED_SKILL_LOSS_WEIGHT',
+            "train_persistent_skill_loss",
+            "train_changed_skill_loss",
+            "validation_changed_skill_macro_f1",
+            "final_transition_weighted_skill_metrics.png",
+            "progress_callback=epoch_output",
+        ],
+        [
+            "**skill-classification loss on examples whose endpoint",
+            "default \\(\\lambda_{\\mathrm{change}}=2.5\\)",
+            "Setting it to `1.0` exactly recovers notebook 43's skill loss",
+            "controlled ablation of direct",
             "test split remains unopened",
         ],
     )

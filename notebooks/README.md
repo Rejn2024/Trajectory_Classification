@@ -444,3 +444,11 @@ TCNs use capped effective-number class weights, label smoothing, skill-branch
 dropout, matrix-only AdamW decay, and engagement-balanced 4:1 natural/priority
 sampling. Checkpoint selection maximises validation macro-F1 over rare skills
 defined from training support; the test split is read only during final evaluation.
+
+[44: transition-weighted skill-only HGT + three TCNs](44_train_transition_weighted_skill_only_absolute_bearing_three_tcns.ipynb)
+keeps notebook 43's model, sampler, regularisation, and checkpoint criterion but
+multiplies the hierarchical skill-classification loss on changed-skill examples.
+The default 2.5 multiplier is normalised within each horizon to preserve the
+objective's scale, and `BVR_SKILL_ONLY_CHANGED_SKILL_LOSS_WEIGHT=1.0` exactly
+recovers notebook 43's loss. Diagnostics separately report persistent- and
+changed-skill losses and validation macro-F1 conditioned on a skill change.
