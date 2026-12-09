@@ -690,6 +690,20 @@ def test_transition_gated_mixture_uses_copy_and_destination_limits():
     torch.testing.assert_close(probabilities.sum(-1), torch.ones(1, 2))
 
 
+def test_transition_gate_horizon_weights_are_normalised_and_validated():
+    values = torch.tensor([[1.0, 2.0, 3.0], [3.0, 4.0, 5.0]])
+    valid = torch.ones_like(values, dtype=torch.bool)
+    equal = gated._weighted_horizon_mean(values, valid, [1.0, 1.0, 1.0])
+    weighted = gated._weighted_horizon_mean(values, valid, [1.0, 2.0, 3.0])
+    assert equal == pytest.approx(3.0)
+    assert weighted == pytest.approx(20 / 6)
+
+    config = gated.default_training_config()
+    config["transition_horizon_loss_weights"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="transition_horizon_loss_weights"):
+        gated._validate_config(config)
+
+
 def test_transition_gated_model_has_no_trainable_persistent_expert(absolute_transition_data):
     config = gated.default_training_config()
     config.update(
@@ -720,6 +734,7 @@ def test_transition_gated_model_has_no_trainable_persistent_expert(absolute_tran
     assert len(changed)
     ids = np.concatenate((changed[:4], training[:8]))[:8]
     batch = gated.skill_batch(absolute_transition_data, ids)
+    assert batch["current_skill_targets"].dtype == torch.long
     outputs = model(batch["inputs"])
     assert outputs["skill_log_probs"].shape == (
         len(ids),
@@ -811,8 +826,12 @@ def test_transition_gated_moe_notebook_is_clean_and_explicit():
         ROOT / "notebooks/45_train_horizon_conditioned_transition_gated_skill_moe.ipynb",
         [
             "BVR_SKILL_MOE_CHANGED_SKILL_LOSS_WEIGHT",
+            "BVR_SKILL_MOE_GATE_HORIZON_WEIGHT_1S",
+            "BVR_SKILL_MOE_GATE_HORIZON_WEIGHT_2S",
+            "BVR_SKILL_MOE_GATE_HORIZON_WEIGHT_5S",
             '"current_skill_loss_weight": CURRENT_SKILL_LOSS_WEIGHT',
             '"destination_skill_loss_weight": DESTINATION_SKILL_LOSS_WEIGHT',
+            '"transition_horizon_loss_weights": GATE_HORIZON_LOSS_WEIGHTS',
             '"selection_changed_weight": SELECTION_CHANGED_WEIGHT',
             '"trainable_persistent_experts": 0',
             "train_current_skill_loss",

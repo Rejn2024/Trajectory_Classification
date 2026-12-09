@@ -59,6 +59,7 @@ def default_training_config():
             "changed_skill_loss_weight": 1.5,
             "current_skill_loss_weight": 0.5,
             "destination_skill_loss_weight": 0.5,
+            "transition_horizon_loss_weights": [1.0, 1.0, 1.0],
             "selection_overall_weight": 0.45,
             "selection_changed_weight": 0.30,
             "selection_rare_weight": 0.25,
@@ -279,15 +280,25 @@ def make_model(config, data):
 def skill_batch(data, ids, device="cpu"):
     batch = baseline.skill_batch(data, ids, device)
     ids = np.asarray(ids, dtype=np.int64)
-    batch["current_skill_targets"] = torch.from_numpy(data.current_target_skills[ids]).to(device)
+    # The prepared array is compactly stored as int16. Hierarchy mapping tensors
+    # require int64 indices, so make the index dtype explicit at materialisation.
+    batch["current_skill_targets"] = torch.from_numpy(
+        np.asarray(data.current_target_skills[ids], dtype=np.int64)
+    ).to(device)
     return batch
 
 
-def _mean_present_weights(weights):
-    """Average horizon weights without treating an absent class as a zero weight."""
-    present = (weights > 0).sum(0)
-    result = weights.sum(0) / present.clamp_min(1)
-    return torch.where(present > 0, result, torch.ones_like(result))[None]
+def _weighted_horizon_mean(values, valid, horizon_weights):
+    """Average examples within horizons, then apply normalised horizon weights."""
+    if values.shape != valid.shape or values.ndim != 2:
+        raise ValueError("Expected matching (batch, horizon) values and validity mask")
+    weights = values.new_tensor(horizon_weights)
+    if weights.shape != (values.shape[1],):
+        raise ValueError("Expected one horizon loss weight per forecast horizon")
+    counts = valid.sum(0)
+    active_weights = weights * (counts > 0)
+    per_horizon = (values * valid).sum(0) / counts.clamp_min(1)
+    return (per_horizon * active_weights).sum() / active_weights.sum().clamp_min(1)
 
 
 def skill_data_loss(
@@ -318,17 +329,18 @@ def skill_data_loss(
         config["changed_skill_loss_weight"],
     )
 
-    current_targets = batch["current_skill_targets"][:, None]
-    current_handedness = (
-        None if handedness_weights is None else handedness_weights.mean(0, keepdim=True)
-    )
+    # Repeat current-state supervision across the three weighting rows. This is
+    # equivalent to averaging the horizon-specific class weights, and it also
+    # preserves the (horizons, pairs, directions) contract when optional
+    # handedness weighting is enabled.
+    current_targets = batch["current_skill_targets"][:, None].expand(-1, len(HORIZONS))
     current_values = baseline._smoothed_hierarchical_example_losses(
-        outputs["current_family_logits"][:, None],
-        outputs["current_direction_logits"][:, None],
+        outputs["current_family_logits"][:, None].expand(-1, len(HORIZONS), -1),
+        outputs["current_direction_logits"][:, None].expand(-1, len(HORIZONS), -1, -1),
         current_targets,
         mapping,
-        _mean_present_weights(class_weights),
-        current_handedness,
+        class_weights,
+        handedness_weights,
         config["label_smoothing"],
         **settings,
     )
@@ -364,7 +376,11 @@ def skill_data_loss(
         transition_values = transition_values * torch.where(
             transition_safe > 0, transition_positive_weights[None], 1
         )
-    transition = baseline._equal_horizon_mean(transition_values, transition_valid)
+    transition = _weighted_horizon_mean(
+        transition_values,
+        transition_valid,
+        config["transition_horizon_loss_weights"],
+    )
     total = (
         skill_losses["skill"]
         + config["current_skill_loss_weight"] * current_skill
@@ -401,6 +417,23 @@ def _validate_config(config):
             or value < 0
         ):
             raise ValueError(f"{name} must be finite and nonnegative")
+    horizon_weights = config["transition_horizon_loss_weights"]
+    if (
+        not isinstance(horizon_weights, (list, tuple))
+        or len(horizon_weights) != len(HORIZONS)
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+            for value in horizon_weights
+        )
+        or sum(horizon_weights) <= 0
+    ):
+        raise ValueError(
+            "transition_horizon_loss_weights must contain one nonnegative finite weight "
+            "per horizon and have a positive sum"
+        )
     selection_total = sum(
         config[name]
         for name in (
@@ -569,7 +602,8 @@ def train_model(
             "transition-weighted final-mixture hierarchical skill loss + "
             "current_skill_loss_weight * current-skill hierarchical loss + "
             "destination_skill_loss_weight * changed-only destination hierarchical loss + "
-            "intent_loss_weight * smoothed intent CE + transition_loss_weight * gate BCE"
+            "intent_loss_weight * smoothed intent CE + transition_loss_weight * "
+            "normalised horizon-weighted gate BCE"
         ),
         "selection": (
             "Weighted validation score combining overall macro-F1, transition-conditioned "
