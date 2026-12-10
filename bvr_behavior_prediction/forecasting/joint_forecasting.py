@@ -147,7 +147,13 @@ def _source_manifests(root, source):
 
 
 def discover_corpus(root, source=None):
-    """Resolve a complete notebook-32 corpus or its parent run directory."""
+    """Resolve a complete notebook-32 corpus or its parent run directory.
+
+    Automatic discovery ignores deliberately selected corpora (for example the
+    notebook-46 rare-skill corpus) so they cannot silently replace a natural
+    training/evaluation distribution.  Passing such a corpus explicitly remains
+    supported.
+    """
     root = Path(root).resolve()
     ranked = []
     for manifest_path in set(_source_manifests(root, source)):
@@ -161,6 +167,10 @@ def discover_corpus(root, source=None):
             and manifest.get("observation_size") == POLICY_FEATURES
             and schema.get("schema_version") == SOURCE_SCHEMA_VERSION
             and schema.get("observation_columns") == list(POLICY_COLUMNS)
+            and (
+                source is not None
+                or manifest.get("selection_policy", "natural") == "natural"
+            )
         ):
             ranked.append(
                 (

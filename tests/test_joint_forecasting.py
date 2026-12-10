@@ -2,6 +2,7 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -258,6 +259,21 @@ def test_prepare_grouped_joint_dataset_and_reload(tmp_path):
     np.testing.assert_array_equal(
         combined[..., joint.POLICY_FEATURES :].sum(axis=-1), np.ones((2, joint.HISTORY_STEPS))
     )
+
+
+def test_automatic_discovery_does_not_select_a_rare_filtered_corpus(tmp_path, monkeypatch):
+    natural = _corpus(tmp_path / "natural")
+    selected = _corpus(tmp_path / "selected")
+    selected_manifest = joint.read_json(selected / "manifest.json")
+    selected_manifest["selection_policy"] = "required_skill_presence"
+    joint.write_json(selected / "manifest.json", selected_manifest)
+    newer = (natural / "manifest.json").stat().st_mtime + 10
+    os.utime(selected / "manifest.json", (newer, newer))
+    manifests = [natural / "manifest.json", selected / "manifest.json"]
+    monkeypatch.setattr(joint, "_source_manifests", lambda root, source: manifests)
+
+    assert joint.discover_corpus(ROOT) == natural.resolve()
+    assert joint.discover_corpus(ROOT, selected) == selected.resolve()
 
 
 def test_notebook_33_is_clean_and_compiles():

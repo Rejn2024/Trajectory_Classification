@@ -12,10 +12,11 @@ import hashlib
 import json
 import os
 import sys
-from collections import deque
+import tempfile
+from collections import Counter, deque
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, time
 
 import numpy as np
 import pandas as pd
@@ -23,13 +24,15 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT), str(ROOT / "bvr_sim_source")]
 
+from bvr_sim.agents.skill_manager import SkillManager
+from tactical_corpus_schema import DT, KEYS, observation_columns, observer_frame
+
 from bvr_behavior_prediction.rl.multi_pilot import load_trained_pilot
 from bvr_behavior_prediction.rl.observation_features import (
-    RADAR_POLICY_OBSERVATION_SIZE, observation_feature_schema,
+    RADAR_POLICY_OBSERVATION_SIZE,
+    observation_feature_schema,
 )
 from bvr_behavior_prediction.rl.scenarios import ScenarioSampler
-from tactical_corpus_schema import DT, KEYS, observer_frame, observation_columns
-from bvr_sim.agents.skill_manager import SkillManager
 
 SIDES = ("A01", "B01")
 
@@ -37,6 +40,9 @@ _CORPUS_MODELS = None
 _CORPUS_OUTPUT = None
 _CORPUS_HISTORY_STEPS = 20
 _CORPUS_EPISODE_SECONDS = 120.0
+_CORPUS_REQUIRED_SKILLS = None
+_CORPUS_DEADLINE_EPOCH = None
+_CORPUS_RETURN_FILE_HASHES = False
 
 
 def sha256(path):
@@ -82,9 +88,19 @@ def _skill_metadata():
     return classes, parameter_names
 
 
-def _initialize_corpus_worker(population, records, output, history_steps, episode_seconds):
+def _initialize_corpus_worker(
+    population,
+    records,
+    output,
+    history_steps,
+    episode_seconds,
+    required_skills=None,
+    deadline_epoch=None,
+    return_file_hashes=False,
+):
     """Load one CPU model cache per worker and prevent BLAS oversubscription."""
     global _CORPUS_MODELS, _CORPUS_OUTPUT, _CORPUS_HISTORY_STEPS, _CORPUS_EPISODE_SECONDS
+    global _CORPUS_REQUIRED_SKILLS, _CORPUS_DEADLINE_EPOCH, _CORPUS_RETURN_FILE_HASHES
     import torch
 
     torch.set_num_threads(1)
@@ -97,6 +113,11 @@ def _initialize_corpus_worker(population, records, output, history_steps, episod
     _CORPUS_OUTPUT = Path(output)
     _CORPUS_HISTORY_STEPS = history_steps
     _CORPUS_EPISODE_SECONDS = episode_seconds
+    _CORPUS_REQUIRED_SKILLS = (
+        frozenset(required_skills) if required_skills is not None else None
+    )
+    _CORPUS_DEADLINE_EPOCH = deadline_epoch
+    _CORPUS_RETURN_FILE_HASHES = bool(return_file_hashes)
 
 
 def _collect_case_worker(case):
@@ -104,6 +125,9 @@ def _collect_case_worker(case):
         case, _CORPUS_MODELS, _CORPUS_OUTPUT,
         history_steps=_CORPUS_HISTORY_STEPS,
         episode_seconds=_CORPUS_EPISODE_SECONDS,
+        required_skills=_CORPUS_REQUIRED_SKILLS,
+        deadline_epoch=_CORPUS_DEADLINE_EPOCH,
+        return_file_hashes=_CORPUS_RETURN_FILE_HASHES,
     )
 
 
@@ -176,11 +200,30 @@ def scenario_case(scenario, index, pilot_a, pilot_b, seed):
     }
 
 
-def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
+def collect_case(
+    case,
+    models,
+    output,
+    history_steps=20,
+    episode_seconds=120.0,
+    required_skills=None,
+    deadline_epoch=None,
+    return_file_hashes=False,
+):
+    """Collect one duel, optionally retaining it only when a required skill occurs.
+
+    Filtering is deliberately performed before Pandas/Parquet materialisation.  A
+    rejected flight therefore incurs simulator and policy-inference work, but no
+    compression or corpus I/O.  ``deadline_epoch`` is checked throughout the
+    simulator loop and once more before any files are written.
+    """
     from bvr_sim import BVR3DEnv
 
     episode_id = case["episode_id"]
     scenario = case["scenario"]
+    required_skills = (
+        frozenset(required_skills) if required_skills is not None else None
+    )
     config = {
         "dt": DT,
         "max_steps": round(episode_seconds / DT),
@@ -194,7 +237,15 @@ def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
         "max_altitude": max(float(scenario["blue_altitude_m"]), float(scenario["red_altitude_m"])),
         "ground_units": {},
     }
-    env = BVR3DEnv(config, logdir=str(output / "logs" / episode_id))
+    # Filtered collection can reject many attempts.  Reuse one tiny temporary
+    # recorder directory per worker instead of creating an empty corpus log
+    # directory for every rejected flight.
+    simulator_log_dir = (
+        output / "logs" / episode_id
+        if required_skills is None
+        else Path(tempfile.gettempdir()) / "bvr-rare-corpus-simulator" / str(os.getpid())
+    )
+    env = BVR3DEnv(config, logdir=str(simulator_log_dir))
     frames = {side: [] for side in SIDES}
     histories = {side: deque(maxlen=history_steps) for side in SIDES}
     tracks = {side: [] for side in SIDES}
@@ -202,6 +253,11 @@ def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
     managers = {side: SkillManager() for side in SIDES}
     active = {}
     skills = {}
+    observed_skills = {side: set() for side in SIDES}
+    rare_skill_counts = {side: Counter() for side in SIDES}
+    first_rare = {}
+    deadline_reached = False
+    aircraft_eliminated = False
 
     def snapshot():
         for side, other in (("A01", "B01"), ("B01", "A01")):
@@ -235,12 +291,23 @@ def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
         snapshot()
         max_steps = config["max_steps"]
         for step in range(max_steps):
+            if deadline_epoch is not None and time() >= deadline_epoch:
+                deadline_reached = True
+                break
             if step % 10 == 0:
                 for side, other in (("A01", "B01"), ("B01", "A01")):
                     pilot_id = case["pilots"][side]
                     name, parameters, _, _, raw = models[pilot_id].act(
                         np.stack(histories[side]), deterministic=True
                     )
+                    observed_skills[side].add(name)
+                    if required_skills is not None and name in required_skills:
+                        rare_skill_counts[side][name] += 1
+                        first_rare.setdefault(
+                            f"{side}:{name}",
+                            {"aircraft_id": side, "skill": name, "step": step,
+                             "time_s": round(step * DT, 8)},
+                        )
                     choice = (name, json.dumps(parameters, sort_keys=True))
                     if active.get(side) != choice:
                         skills[side] = managers[side].create_skill(name, parameters)
@@ -262,10 +329,53 @@ def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
             env.step(actions)
             snapshot()
             if any(not env.agents[side].is_alive for side in SIDES):
+                aircraft_eliminated = True
                 break
     finally:
         env.close()
 
+    if deadline_epoch is not None and time() >= deadline_epoch:
+        deadline_reached = True
+    matched_skills = sorted({name for counts in rare_skill_counts.values() for name in counts})
+    saved = not deadline_reached and (
+        required_skills is None or bool(matched_skills)
+    )
+    termination_reason = (
+        "wall_clock_deadline"
+        if deadline_reached
+        else "aircraft_elimination"
+        if aircraft_eliminated
+        else "episode_limit"
+    )
+    record = {
+        "episode_id": episode_id,
+        "scenario_group": case["scenario_group"],
+        "seed": case["seed"],
+        "pilots": case["pilots"],
+        "frames": len(tracks["A01"]),
+        "duration_s": float(tracks["A01"][-1]["time_s"]),
+        "scenario": scenario,
+        "saved": saved,
+        "discard_reason": None if saved else (
+            "wall_clock_deadline" if deadline_reached else "no_required_skill"
+        ),
+        "termination_reason": termination_reason,
+        "observed_skills": {
+            side: sorted(names) for side, names in observed_skills.items()
+        },
+        "matched_required_skills": matched_skills,
+        "required_skill_decisions": {
+            side: dict(sorted(counts.items())) for side, counts in rare_skill_counts.items()
+        },
+        "first_required_skill_events": sorted(
+            first_rare.values(), key=lambda item: (item["step"], item["aircraft_id"], item["skill"])
+        ),
+        "files": {},
+    }
+    if not saved:
+        return record
+
+    written = []
     for side in SIDES:
         observation = pd.DataFrame(
             frames[side], columns=observation_columns(RADAR_POLICY_OBSERVATION_SIZE)
@@ -278,18 +388,19 @@ def collect_case(case, models, output, history_steps=20, episode_seconds=120.0):
         directory.mkdir(parents=True, exist_ok=True)
         # One file per side keeps future grouped splits simple and preserves the
         # exact raw feature channels independently for both viewpoints.
-        write_parquet(directory / "observations" / f"{episode_id}.parquet", observation)
-        write_parquet(directory / "tracks" / f"{episode_id}.parquet", track)
-        write_parquet(directory / "target_decisions" / f"{episode_id}.parquet", decision)
-    return {
-        "episode_id": episode_id,
-        "scenario_group": case["scenario_group"],
-        "seed": case["seed"],
-        "pilots": case["pilots"],
-        "frames": len(tracks["A01"]),
-        "duration_s": float(tracks["A01"][-1]["time_s"]),
-        "scenario": scenario,
-    }
+        paths = (
+            directory / "observations" / f"{episode_id}.parquet",
+            directory / "tracks" / f"{episode_id}.parquet",
+            directory / "target_decisions" / f"{episode_id}.parquet",
+        )
+        for path, frame in zip(paths, (observation, track, decision), strict=True):
+            write_parquet(path, frame)
+            written.append(path)
+    if return_file_hashes:
+        record["files"] = {
+            path.relative_to(output).as_posix(): sha256(path) for path in written
+        }
+    return record
 
 
 def generate(population, output, flights=100, seed=26110600, episode_seconds=120.0, workers=0):

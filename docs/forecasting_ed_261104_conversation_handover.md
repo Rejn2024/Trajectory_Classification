@@ -4,7 +4,7 @@ Last updated: 2026-12-10
 
 Branch: `forecasting_ed_261104`
 
-Reference commit when this handover was written: `3a78318`
+Reference baseline for the notebook-45 results below: `3a78318`
 
 ## Purpose
 
@@ -30,6 +30,7 @@ The central model family combines a typed graph encoder with causal temporal con
 | `43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb` | Regularised skill-only baseline | Removes trajectory prediction. Uses two graph message-passing layers and three independent skill TCNs, one per horizon. |
 | `44_train_transition_weighted_skill_only_absolute_bearing_three_tcns.ipynb` | Transition-weighted skill-only model | Extends notebook 43 by upweighting examples whose endpoint skill differs from the current skill. Default changed-example multiplier: 2.5. |
 | `45_train_horizon_conditioned_transition_gated_skill_moe.ipynb` | Transition-gated skill MoE | Uses a learned current-skill distribution, transition gate, changed-destination expert, shared TCN, and horizon embeddings. Includes independent gate-loss weights for +1 s, +2 s, and +5 s. |
+| `46_generate_rare_skill_forecasting_corpus.ipynb` | Generate a targeted rare-skill corpus | Runs randomized notebook-32-style NN duels for at most 12 wall-clock hours, retains at most 5,000 physical flights, and writes a flight only when either aircraft exhibits a configured rare skill. |
 
 ## Data representation
 
@@ -83,6 +84,8 @@ The current corpus contains approximately 10,000 physical flights/scenario group
 Training used roughly 558,000 fixed, non-overlapping 20-frame (approximately 2-second) histories, alternating aircraft/time perspective. Validation and test used denser approximately 1-second origins and contain roughly 1.67 million windows each. This asymmetry is important: much of the apparent data scarcity in training can be relieved by using additional origins from the existing training flights without contaminating group splits.
 
 Priority samples in notebook 37 onward are training windows associated with a skill transition or a bottom-quantile/rare skill according to statistics fitted on the training split. Held-out priority scores are not used to fit the sampler. Mixed minibatches draw both natural-frequency and priority examples. The natural-to-priority ratio is configurable; a 4:1 default was used in the transition-aware work.
+
+Notebook 46 provides a separate way to increase rare-skill exposure at corpus-generation time. Its default filter is the six-class rare set reported by notebook 45: `notch_left`, `notch_right`, `beam_missile_left`, `dive_defense`, `last_ditch_break`, and `defensive_reversal`. Non-matching attempts are rejected in memory before Parquet conversion or disk writes. The resulting corpus is explicitly marked `selection_policy: required_skill_presence`; automatic notebook-33 corpus discovery ignores it so it cannot silently replace natural-distribution data. Pass its path explicitly when it is intentionally used, and never use this selected distribution as validation or test data.
 
 Some rare skills have very few independent training flights despite many overlapping windows. Approximate physical-flight counts observed during analysis included:
 
@@ -154,6 +157,7 @@ Relevant implementation files include:
 - `bvr_behavior_prediction/forecasting/absolute_bearing_transition_forecasting.py`;
 - `bvr_behavior_prediction/forecasting/skill_only_forecasting_gnn.py`;
 - `bvr_behavior_prediction/forecasting/transition_gated_skill_forecasting_gnn.py`;
+- `scripts/generate_rare_skill_forecasting_corpus.py`;
 - `tests/test_transition_forecasting.py`.
 
 ## Objectives and metrics
