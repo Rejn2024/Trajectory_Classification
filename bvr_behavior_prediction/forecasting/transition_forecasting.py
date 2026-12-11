@@ -32,30 +32,69 @@ def _source_directory(root, base_manifest):
 
 
 def _current_target_skills(root, base):
-    source = _source_directory(root, base.manifest)
-    source_manifest = read_json(source / "manifest.json")
-    if sha256(source / "manifest.json") != base.manifest["source_manifest_sha256"]:
-        raise ValueError("Source corpus manifest differs from notebook-33 preparation")
     current = np.full(len(base.samples), -1, dtype=np.int16)
-    for (episode_id, target_id), rows in base.samples.groupby(
-        ["episode_id", "target_id"], sort=True
-    ):
-        relative = f"{target_id}/target_decisions/{episode_id}.parquet"
-        verify_source(source, source_manifest, relative)
-        decisions = pd.read_parquet(source / relative)
-        if decisions.step.duplicated().any() or not decisions.skill.isin(base.classes).all():
-            raise ValueError(f"Invalid target decision stream: {episode_id}/{target_id}")
-        by_step = decisions.set_index("step").skill.map(
-            {name: index for index, name in enumerate(base.classes)}
-        )
-        steps = base.samples.loc[rows.index, "step"].to_numpy(dtype=np.int64)
-        labels = by_step.reindex(steps).to_numpy(dtype=np.float64)
-        if np.isnan(labels).any():
-            raise ValueError(f"Missing skill at a forecast origin: {episode_id}/{target_id}")
-        current[rows.index.to_numpy()] = labels.astype(np.int16)
+    sources = base.manifest.get("source_corpora")
+    if sources:
+        required = {"source_corpus", "source_episode_id"}
+        if not required.issubset(base.samples.columns):
+            raise ValueError("Multi-corpus data is missing sample provenance columns")
+        for source_name, records in base.samples.groupby("source_corpus", sort=True):
+            if source_name not in sources:
+                raise ValueError(f"Unknown sample source corpus: {source_name}")
+            source = Path(sources[source_name]["directory"]).expanduser().resolve()
+            source_manifest = read_json(source / "manifest.json")
+            if sha256(source / "manifest.json") != sources[source_name]["manifest_sha256"]:
+                raise ValueError(f"Source corpus manifest changed: {source_name}")
+            for (episode_id, target_id), rows in records.groupby(
+                ["source_episode_id", "target_id"], sort=True
+            ):
+                _fill_current_target_skills(
+                    current,
+                    base,
+                    rows,
+                    source,
+                    source_manifest,
+                    str(episode_id),
+                    target_id,
+                )
+    else:
+        source = _source_directory(root, base.manifest)
+        source_manifest = read_json(source / "manifest.json")
+        if sha256(source / "manifest.json") != base.manifest["source_manifest_sha256"]:
+            raise ValueError("Source corpus manifest differs from notebook-33 preparation")
+        for (episode_id, target_id), rows in base.samples.groupby(
+            ["episode_id", "target_id"], sort=True
+        ):
+            _fill_current_target_skills(
+                current,
+                base,
+                rows,
+                source,
+                source_manifest,
+                episode_id,
+                target_id,
+            )
     if (current < 0).any():
         raise ValueError("Failed to recover every current target skill")
     return current
+
+
+def _fill_current_target_skills(
+    current, base, rows, source, source_manifest, episode_id, target_id
+):
+    relative = f"{target_id}/target_decisions/{episode_id}.parquet"
+    verify_source(source, source_manifest, relative)
+    decisions = pd.read_parquet(source / relative)
+    if decisions.step.duplicated().any() or not decisions.skill.isin(base.classes).all():
+        raise ValueError(f"Invalid target decision stream: {episode_id}/{target_id}")
+    by_step = decisions.set_index("step").skill.map(
+        {name: index for index, name in enumerate(base.classes)}
+    )
+    steps = base.samples.loc[rows.index, "step"].to_numpy(dtype=np.int64)
+    labels = by_step.reindex(steps).to_numpy(dtype=np.float64)
+    if np.isnan(labels).any():
+        raise ValueError(f"Missing skill at a forecast origin: {episode_id}/{target_id}")
+    current[rows.index.to_numpy()] = labels.astype(np.int16)
 
 
 def _priority_metadata(base, transitions, rare_quantile, transition_boost, max_rarity_ratio):

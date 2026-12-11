@@ -879,6 +879,30 @@ def test_60_20_20_transition_gated_moe_notebook_is_clean_and_explicit():
     )
 
 
+def test_combined_60_20_20_transition_gated_moe_notebook_is_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT
+        / "notebooks/50_train_combined_60_20_20_horizon_conditioned_transition_gated_skill_moe.ipynb",
+        [
+            'DATA_ROOT = ROOT / "artifacts/joint_motion_skill_combined_60_20_20"',
+            "Notebook 49 receipt not found",
+            "Notebook-49 prepared data changed",
+            'supplement.get("selection_policy") != "required_skill_presence"',
+            'supplement.get("assignment") != "train only"',
+            'held_out_sources != {"natural"}',
+            '"training_supplement_physical_flights": supplement["physical_flights"]',
+            '"transition_horizon_loss_weights": GATE_HORIZON_LOSS_WEIGHTS',
+            "progress_callback=epoch_output",
+        ],
+        [
+            "notebook-49 counterpart to notebook 48",
+            "sealed final test contain natural-distribution flights only",
+            "single shared causal TCN",
+            "test split remains unopened",
+        ],
+    )
+
+
 def test_skill_only_training_selects_on_validation(absolute_transition_data, tmp_path):
     config = skill_only.default_training_config()
     config.update(

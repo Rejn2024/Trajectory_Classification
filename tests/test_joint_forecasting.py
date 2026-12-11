@@ -8,7 +8,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from bvr_behavior_prediction.forecasting import absolute_bearing_transition_forecasting as absolute
 from bvr_behavior_prediction.forecasting import joint_forecasting as joint
+from bvr_behavior_prediction.forecasting import training_corpus_augmentation as augmentation
+from bvr_behavior_prediction.forecasting import transition_forecasting as transition
 from bvr_behavior_prediction.rl.observation_features import observation_feature_schema
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -288,6 +291,71 @@ def test_automatic_discovery_does_not_select_a_rare_filtered_corpus(tmp_path, mo
     assert joint.discover_corpus(ROOT, selected) == selected.resolve()
 
 
+def test_selected_corpus_augments_training_only_and_supports_transitions(tmp_path):
+    natural = _corpus(tmp_path / "natural", flights=6)
+    selected = _corpus(tmp_path / "selected", flights=3)
+    selected_manifest = joint.read_json(selected / "manifest.json")
+    selected_manifest["selection_policy"] = "required_skill_presence"
+    selected_manifest["required_skills"] = ["notch_left"]
+    joint.write_json(selected / "manifest.json", selected_manifest)
+
+    natural_output = tmp_path / "natural-prepared"
+    joint.prepare_dataset(
+        ROOT,
+        natural_output,
+        natural,
+        split_seed=261211,
+        split_fractions=(0.6, 0.2, 0.2),
+    )
+    natural_data = joint.JointForecastData(natural_output)
+    combined_output = tmp_path / "combined-prepared"
+    manifest = augmentation.augment_training_dataset(
+        ROOT,
+        natural_output,
+        combined_output,
+        selected,
+        split_seed=261211,
+        chunk_size=17,
+    )
+    combined = joint.JointForecastData(combined_output)
+
+    assert manifest["training_supplement"]["assignment"] == "train only"
+    assert manifest["training_supplement"]["physical_flights"] == 3
+    assert manifest["split_fractions"] == {"train": 0.6, "test": 0.2, "validation": 0.2}
+    assert set(combined.samples.loc[combined.indices["test"], "source_corpus"]) == {"natural"}
+    assert set(combined.samples.loc[combined.indices["validation"], "source_corpus"]) == {
+        "natural"
+    }
+    supplement = combined.samples.source_corpus.eq("notebook_46_supplement")
+    assert supplement.any()
+    assert combined.samples.loc[supplement, "split"].eq("train").all()
+    assert len(combined.indices["test"]) == len(natural_data.indices["test"])
+    assert len(combined.indices["validation"]) == len(natural_data.indices["validation"])
+    assert not (
+        set(combined.samples.loc[combined.indices["train"], "scenario_group"])
+        & set(combined.samples.loc[combined.indices["test"], "scenario_group"])
+    )
+
+    transition_output = tmp_path / "combined-transition"
+    transition.prepare_transition_dataset(ROOT, combined_output, transition_output)
+    transition_data = transition.TransitionForecastData(transition_output)
+    assert len(transition_data.samples) == len(combined.samples)
+    assert (transition_data.priority_sampling_scores[transition_data.indices["test"]] == 0).all()
+    assert (
+        transition_data.priority_sampling_scores[transition_data.indices["validation"]] == 0
+    ).all()
+
+    absolute_output = tmp_path / "combined-absolute"
+    absolute.prepare_absolute_bearing_dataset(
+        transition_output, absolute_output, chunk_size=17
+    )
+    absolute_data = absolute.AbsoluteBearingTransitionForecastData(absolute_output)
+    assert absolute_data.manifest["training_supplement"]["assignment"] == "train only"
+    assert set(absolute_data.samples.loc[absolute_data.indices["test"], "source_corpus"]) == {
+        "natural"
+    }
+
+
 def test_notebook_33_is_clean_and_compiles():
     notebook = json.loads(
         (ROOT / "notebooks/33_prepare_joint_relative_motion_skill_forecasting.ipynb").read_text()
@@ -322,6 +390,43 @@ def test_notebook_47_uses_grouped_60_20_20_preparation_and_compiles():
     assert "prepare_transition_dataset" in source
     assert "prepare_absolute_bearing_dataset" in source
     assert "BVR_JOINT_ABSOLUTE_BEARING_TRANSITION_FORECAST_DATA" in source
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            ast.parse("".join(cell["source"]))
+            assert cell["execution_count"] is None
+            assert not cell["outputs"]
+
+
+def test_notebook_49_combines_selected_training_data_without_heldout_leakage():
+    notebook = json.loads(
+        (
+            ROOT
+            / "notebooks/49_prepare_combined_60_20_20_absolute_bearing_transition_forecasting.ipynb"
+        ).read_text()
+    )
+    source = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    )
+    markdown = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "markdown"
+    )
+    for required in (
+        "BVR_COMBINED_60_20_20_NATURAL_CORPUS",
+        "BVR_COMBINED_60_20_20_RARE_CORPUS",
+        "augment_training_dataset",
+        "COMBINED_BASE_OUTPUT",
+        "prepare_transition_dataset",
+        "prepare_absolute_bearing_dataset",
+        "notebook_46_supplement",
+        "notebook_50_data",
+    ):
+        assert required in source
+    assert "every notebook-46 flight is then added to training only" in markdown
+    assert "Validation and test contain natural flights only" in markdown
     for cell in notebook["cells"]:
         if cell["cell_type"] == "code":
             ast.parse("".join(cell["source"]))
