@@ -222,6 +222,15 @@ def test_skill_targets_support_pandas_copy_on_write():
     assert np.all(skill[~valid] == -1)
 
 
+def test_configurable_split_fractions_use_largest_remainders():
+    np.testing.assert_array_equal(joint._split_counts(10, (0.6, 0.2, 0.2)), [6, 2, 2])
+    np.testing.assert_array_equal(joint._split_counts(6, (0.4, 0.3, 0.3)), [2, 2, 2])
+    with np.testing.assert_raises(ValueError):
+        joint.validate_split_fractions((0.6, 0.2, 0.3))
+    with np.testing.assert_raises(ValueError):
+        joint.validate_split_fractions((0.8, 0.2, 0.0))
+
+
 def test_prepare_grouped_joint_dataset_and_reload(tmp_path):
     corpus = _corpus(tmp_path)
     assert joint.discover_corpus(ROOT, corpus.parent) == corpus
@@ -246,6 +255,9 @@ def test_prepare_grouped_joint_dataset_and_reload(tmp_path):
     assert (output / "family_support_by_split.csv").is_file()
     assert (output / "direction_support_by_split.csv").is_file()
     assert (output / "intent_support_by_split.csv").is_file()
+    assert (output / "skill_group_support_by_split.csv").is_file()
+    assert manifest["split_fractions"] == {"train": 0.4, "test": 0.3, "validation": 0.3}
+    assert manifest["test_partition_policy"].startswith("held out")
     assert joint.nonoverlap_audit(data.samples)["verified"]
     raw = data.policy_history(data.indices["train"][:2], standardize=False)
     combined = data.history(data.indices["train"][:2], standardize=False)
@@ -285,6 +297,31 @@ def test_notebook_33_is_clean_and_compiles():
     )
     assert "BVR_JOINT_FORECAST_CORPUS" in source
     assert "prepare_dataset" in source and "JointForecastData" in source
+    for cell in notebook["cells"]:
+        if cell["cell_type"] == "code":
+            ast.parse("".join(cell["source"]))
+            assert cell["execution_count"] is None
+            assert not cell["outputs"]
+
+
+def test_notebook_47_uses_grouped_60_20_20_preparation_and_compiles():
+    notebook = json.loads(
+        (
+            ROOT
+            / "notebooks/47_prepare_60_20_20_absolute_bearing_transition_forecasting.ipynb"
+        ).read_text()
+    )
+    source = "\n".join(
+        "".join(cell.get("source", []))
+        for cell in notebook["cells"]
+        if cell["cell_type"] == "code"
+    )
+    assert "0.6,0.2,0.2" in source
+    assert "split_fractions=SPLIT_FRACTIONS" in source
+    assert "scenario_skill_support" in source
+    assert "prepare_transition_dataset" in source
+    assert "prepare_absolute_bearing_dataset" in source
+    assert "BVR_JOINT_ABSOLUTE_BEARING_TRANSITION_FORECAST_DATA" in source
     for cell in notebook["cells"]:
         if cell["cell_type"] == "code":
             ast.parse("".join(cell["source"]))

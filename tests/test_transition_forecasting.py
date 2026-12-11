@@ -82,6 +82,12 @@ def test_transition_preparation_is_exact_and_training_only(transition_data):
     assert (data.priority_sampling_scores[data.indices["train"]] > 0).any()
     assert (data.priority_sampling_scores[data.indices["test"]] == 0).all()
     assert (data.priority_sampling_scores[data.indices["validation"]] == 0).all()
+    support = np.genfromtxt(
+        data.directory / "transition_support_by_split.csv", delimiter=",", names=True
+    )
+    assert "transition_physical_flights" in support.dtype.names
+    pairs = data.directory / "skill_transition_support_by_split.csv"
+    assert pairs.is_file() and pairs.stat().st_size > 0
 
 
 def test_mixed_minibatches_keep_epoch_size_and_priority_draws(transition_data):

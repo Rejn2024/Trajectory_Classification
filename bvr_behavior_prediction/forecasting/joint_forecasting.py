@@ -33,6 +33,7 @@ DECISION_STEPS = 10
 NONOVERLAP_STRIDE_STEPS = 20
 SIDES = ("A01", "B01")
 SPLITS = ("train", "test", "validation")
+DEFAULT_SPLIT_FRACTIONS = (0.4, 0.3, 0.3)
 POLICY_FEATURES = 114
 POLICY_COLUMNS = tuple(f"obs_{index:02d}" for index in range(POLICY_FEATURES))
 KEY_COLUMNS = ("episode_id", "step", "time_s")
@@ -580,8 +581,42 @@ def analyze_corpus(root, source=None):
     }
 
 
-def split_scenarios(analysis, seed=1729):
+def validate_split_fractions(split_fractions):
+    """Return three positive train/test/validation fractions summing to one."""
+    fractions = np.asarray(split_fractions, dtype=np.float64)
+    if (
+        fractions.shape != (len(SPLITS),)
+        or not np.isfinite(fractions).all()
+        or (fractions <= 0).any()
+        or not np.isclose(fractions.sum(), 1.0, rtol=0, atol=1e-12)
+    ):
+        raise ValueError(
+            f"split_fractions must contain positive {SPLITS} fractions summing to one"
+        )
+    return fractions
+
+
+def _split_counts(size, split_fractions):
+    """Use largest remainders while retaining at least one group per split."""
+    fractions = validate_split_fractions(split_fractions)
+    if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size < len(SPLITS):
+        raise ValueError(f"size must be an integer of at least {len(SPLITS)}")
+    desired = fractions * int(size)
+    counts = np.maximum(1, np.floor(desired).astype(np.int64))
+    while counts.sum() < size:
+        counts[int(np.argmax(desired - counts))] += 1
+    while counts.sum() > size:
+        eligible = counts > 1
+        if not eligible.any():
+            raise ValueError("Cannot retain one group in every split")
+        excess = np.where(eligible, counts - desired, -np.inf)
+        counts[int(np.argmax(excess))] -= 1
+    return counts
+
+
+def split_scenarios(analysis, seed=1729, split_fractions=DEFAULT_SPLIT_FRACTIONS):
     """Use range quotas and bounded swaps to balance both joint target tasks."""
+    fractions = validate_split_fractions(split_fractions)
     episodes = analysis["episodes"]
     skill_counts = np.asarray(analysis["skill_counts"])
     motion_counts = np.asarray(analysis["motion_counts"])
@@ -630,7 +665,6 @@ def split_scenarios(analysis, seed=1729):
         )
         strata[strata == label] = neighbour
     rng = np.random.default_rng(seed)
-    fractions = np.asarray([0.4, 0.3, 0.3])
     best = None
     for _ in range(4):
         assignment = np.empty(len(names), dtype=np.int8)
@@ -639,12 +673,10 @@ def split_scenarios(analysis, seed=1729):
             indices = rng.permutation(np.flatnonzero(strata == stratum))
             if len(indices) < 3:
                 raise ValueError("Range stratum has too few groups for three partitions")
-            train_count = max(1, round(len(indices) * 0.4))
-            test_count = max(1, round(len(indices) * 0.3))
-            if train_count + test_count >= len(indices):
-                train_count, test_count = len(indices) - 2, 1
+            counts = _split_counts(len(indices), fractions)
+            boundaries = np.cumsum(counts[:-1])
             for split, subset in enumerate(
-                np.split(indices, [train_count, train_count + test_count])
+                np.split(indices, boundaries)
             ):
                 assignment[subset] = split
             buckets[stratum] = indices
@@ -689,6 +721,44 @@ def split_scenarios(analysis, seed=1729):
         }
         for index, name in enumerate(names)
     }
+
+
+def scenario_skill_support(analysis, groups):
+    """Summarise pre-materialisation skill support by independent physical group."""
+    episodes = analysis["episodes"].reset_index(drop=True)
+    counts = np.asarray(analysis["skill_counts"])
+    classes = list(analysis["classes"])
+    if counts.shape != (len(episodes), len(HORIZONS), len(classes)):
+        raise ValueError("Analysis skill counts have an unexpected shape")
+    names = set(episodes.scenario_group)
+    if set(groups) != names:
+        raise ValueError("Scenario assignments and analyzed groups differ")
+    assigned = episodes.scenario_group.map(lambda name: groups[name]["split"])
+    if not assigned.isin(SPLITS).all():
+        raise ValueError("Scenario assignments contain an unknown split")
+    rows = []
+    for split in SPLITS:
+        split_mask = assigned.eq(split).to_numpy()
+        for horizon, seconds in enumerate(HORIZONS):
+            for class_index, skill in enumerate(classes):
+                values = counts[:, horizon, class_index]
+                present = split_mask & (values > 0)
+                rows.append(
+                    {
+                        "split": split,
+                        "horizon_s": float(seconds),
+                        "skill": skill,
+                        "windows": int(values[split_mask].sum()),
+                        "perspective_episodes": int(present.sum()),
+                        "physical_flights": int(
+                            episodes.loc[present, "episode_id"].nunique()
+                        ),
+                        "scenario_groups": int(
+                            episodes.loc[present, "scenario_group"].nunique()
+                        ),
+                    }
+                )
+    return pd.DataFrame(rows)
 
 
 def nonoverlapping_train_mask(ends, episode_id, observer_id, seed=1729):
@@ -781,9 +851,17 @@ def _hierarchy_support(samples, targets, names, column):
     return pd.DataFrame(rows)
 
 
-def prepare_dataset(root, output, source=None, split_seed=1729, analysis=None):
+def prepare_dataset(
+    root,
+    output,
+    source=None,
+    split_seed=1729,
+    analysis=None,
+    split_fractions=DEFAULT_SPLIT_FRACTIONS,
+):
     """Write a hash-pinned joint dataset from the notebook-32 corpus."""
     root, output = Path(root).resolve(), Path(output).resolve()
+    fractions = validate_split_fractions(split_fractions)
     if output.exists() and any(output.iterdir()):
         raise ValueError("Choose an empty prepared-data directory or reuse its manifest")
     analysis = analyze_corpus(root, source) if analysis is None else analysis
@@ -795,7 +873,7 @@ def prepare_dataset(root, output, source=None, split_seed=1729, analysis=None):
         raise ValueError("Source manifest changed after analysis; rerun the survey")
     if analysis["classes"] != classes:
         raise ValueError("Skill catalogue changed after analysis")
-    groups = split_scenarios(analysis, split_seed)
+    groups = split_scenarios(analysis, split_seed, fractions)
     perspectives = perspectives.copy()
     perspectives["split"] = perspectives.scenario_group.map(lambda name: groups[name]["split"])
     output.mkdir(parents=True, exist_ok=True)
@@ -1037,6 +1115,9 @@ def prepare_dataset(root, output, source=None, split_seed=1729, analysis=None):
             )
     pd.DataFrame(before_motion_rows).to_csv(output / "motion_support_before_split.csv", index=False)
     pd.DataFrame(before_skill_rows).to_csv(output / "skill_support_before_split.csv", index=False)
+    scenario_skill_support(analysis, groups).to_csv(
+        output / "skill_group_support_by_split.csv", index=False
+    )
     _skill_support(samples, arrays["skill_targets"], classes).to_csv(
         output / "skill_support_by_split.csv", index=False
     )
@@ -1130,7 +1211,11 @@ def prepare_dataset(root, output, source=None, split_seed=1729, analysis=None):
         "split_strategy": (
             "scenario-group range-quantile quotas with bounded joint motion/skill support swaps"
         ),
-        "split_fractions": dict(zip(SPLITS, (0.4, 0.3, 0.3))),
+        "split_fractions": dict(zip(SPLITS, fractions.tolist())),
+        "test_partition_policy": (
+            "held out from scaling, weighting, minibatch sampling, checkpoint selection, and "
+            "early stopping; access only during final model evaluation"
+        ),
         "window_sampling": {
             "train": (
                 "disjoint 20-frame histories across both perspectives, alternating by "

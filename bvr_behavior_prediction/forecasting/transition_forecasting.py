@@ -152,22 +152,76 @@ def prepare_transition_dataset(
     ).to_parquet(output / "sampling_metadata.parquet", index=False, compression="zstd")
 
     support_rows = []
+    pair_rows = []
     for split in SPLITS:
         ids = base.indices[split]
         for horizon, seconds in enumerate(HORIZONS):
             labels = transitions[ids, horizon]
             valid_labels = labels >= 0
+            persistent_ids = ids[labels == 0]
+            transition_ids = ids[labels == 1]
             support_rows.append(
                 {
                     "split": split,
                     "horizon_s": float(seconds),
                     "valid_windows": int(valid_labels.sum()),
-                    "persistent_windows": int((labels[valid_labels] == 0).sum()),
-                    "transition_windows": int((labels[valid_labels] == 1).sum()),
+                    "persistent_windows": len(persistent_ids),
+                    "transition_windows": len(transition_ids),
+                    "persistent_physical_flights": int(
+                        base.samples.iloc[persistent_ids].episode_id.nunique()
+                    ),
+                    "transition_physical_flights": int(
+                        base.samples.iloc[transition_ids].episode_id.nunique()
+                    ),
+                    "persistent_scenario_groups": int(
+                        base.samples.iloc[persistent_ids].scenario_group.nunique()
+                    ),
+                    "transition_scenario_groups": int(
+                        base.samples.iloc[transition_ids].scenario_group.nunique()
+                    ),
                     "transition_rate": float(labels[valid_labels].mean()),
                 }
             )
+            if len(transition_ids):
+                pairs = pd.DataFrame(
+                    {
+                        "current_skill_index": current[transition_ids],
+                        "destination_skill_index": base.skill_targets[
+                            transition_ids, horizon
+                        ],
+                        "episode_id": base.samples.iloc[transition_ids].episode_id.to_numpy(),
+                        "scenario_group": base.samples.iloc[
+                            transition_ids
+                        ].scenario_group.to_numpy(),
+                    }
+                )
+                for (current_index, destination_index), rows in pairs.groupby(
+                    ["current_skill_index", "destination_skill_index"], sort=True
+                ):
+                    pair_rows.append(
+                        {
+                            "split": split,
+                            "horizon_s": float(seconds),
+                            "current_skill": base.classes[int(current_index)],
+                            "destination_skill": base.classes[int(destination_index)],
+                            "windows": len(rows),
+                            "physical_flights": int(rows.episode_id.nunique()),
+                            "scenario_groups": int(rows.scenario_group.nunique()),
+                        }
+                    )
     pd.DataFrame(support_rows).to_csv(output / "transition_support_by_split.csv", index=False)
+    pd.DataFrame(
+        pair_rows,
+        columns=(
+            "split",
+            "horizon_s",
+            "current_skill",
+            "destination_skill",
+            "windows",
+            "physical_flights",
+            "scenario_groups",
+        ),
+    ).to_csv(output / "skill_transition_support_by_split.csv", index=False)
 
     manifest = {
         **{key: value for key, value in base.manifest.items() if key != "files"},
@@ -180,6 +234,11 @@ def prepare_transition_dataset(
             "future catalogue skill differs from its exact skill at the forecast origin; "
             "missing future labels are -1"
         ),
+        "transition_pair_support": {
+            "file": "skill_transition_support_by_split.csv",
+            "pair": "exact current target skill -> exact future destination skill",
+            "independence_unit": "scenario_group / physical flight",
+        },
         "priority_sampling": {
             "fitted_on": "retained training labels only",
             "rare_quantile": float(rare_quantile),
