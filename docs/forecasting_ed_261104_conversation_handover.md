@@ -1,6 +1,6 @@
 # Forecasting work handover: `forecasting_ed_261104`
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 
 Branch: `forecasting_ed_261104`
 
@@ -10,7 +10,7 @@ Reference baseline for the notebook-45 results below: `3a78318`
 
 This document summarises the forecasting work developed through this conversation so that a future chat can recover the technical context without replaying the full discussion. The work began with a joint position/trajectory and hierarchical skill forecaster, progressed through alternative coordinate systems and transition-aware sampling, and most recently focused on regularised, skill-only transition forecasting.
 
-The central model family combines a typed graph encoder with causal temporal convolutional networks (TCNs) and separate forecast horizons at approximately +1 s, +2 s, and +5 s. The current experimental endpoint is notebook 45, a horizon-conditioned, transition-gated mixture-of-experts (MoE) skill forecaster.
+The central model family combines a typed graph encoder with causal temporal convolutional networks (TCNs) and separate forecast horizons at approximately +1 s, +2 s, and +5 s. The current training entry point is notebook 48, which applies notebook 45's horizon-conditioned, transition-gated mixture-of-experts (MoE) skill forecaster to notebook 47's grouped 60/20/20 dataset.
 
 ## Notebook lineage
 
@@ -32,6 +32,7 @@ The central model family combines a typed graph encoder with causal temporal con
 | `45_train_horizon_conditioned_transition_gated_skill_moe.ipynb` | Transition-gated skill MoE | Uses a learned current-skill distribution, transition gate, changed-destination expert, shared TCN, and horizon embeddings. Includes independent gate-loss weights for +1 s, +2 s, and +5 s. |
 | `46_generate_rare_skill_forecasting_corpus.ipynb` | Generate a targeted rare-skill corpus | Runs randomized notebook-32-style NN duels for at most 12 wall-clock hours, retains at most 5,000 physical flights, and writes a flight only when either aircraft exhibits a configured rare skill. |
 | `47_prepare_60_20_20_absolute_bearing_transition_forecasting.ipynb` | Prepare a 60/20/20 notebook-45 dataset | Creates a grouped 60% train, 20% test, 20% validation split; audits held-out rare-skill and transition-pair support; adds transition supervision; and materialises the absolute-bearing/log-range inputs consumed by notebook 45. |
+| `48_train_60_20_20_horizon_conditioned_transition_gated_skill_moe.ipynb` | Train notebook 45's MoE on notebook 47 data | Resolves notebook 47's latest receipt by default, verifies the receipt digest and 60/20/20 manifest split, and otherwise preserves notebook 45's architecture, losses, sampling controls, and validation-based checkpoint selection. |
 
 ## Data representation
 
@@ -89,6 +90,8 @@ Priority samples in notebook 37 onward are training windows associated with a sk
 Notebook 46 provides a separate way to increase rare-skill exposure at corpus-generation time. Its default filter is the six-class rare set reported by notebook 45: `notch_left`, `notch_right`, `beam_missile_left`, `dive_defense`, `last_ditch_break`, and `defensive_reversal`. Non-matching attempts are rejected in memory before Parquet conversion or disk writes. The resulting corpus is explicitly marked `selection_policy: required_skill_presence`; automatic notebook-33 corpus discovery ignores it so it cannot silently replace natural-distribution data. Pass its path explicitly when it is intentionally used, and never use this selected distribution as validation or test data.
 
 Notebook 47 generalises the grouped splitter while preserving notebook 33's historical 40/30/30 default. Its new preparation uses 60/20/20 physical-flight fractions and a separate split seed. It rejects rare-selected source corpora, fits all scaling/weighting metadata on training only, keeps priority scores zero in held-out data, and records the test partition as sealed until final evaluation. The pre-materialisation audit enforces configurable rare-skill support in both held-out partitions (20 independent flights by default) and reports shortfalls against a preferred 50-flight target. Transition preparation also writes current-skill → destination-skill support by independent flight for targeted corpus planning.
+
+Notebook 48 is the training entry point for notebook 47's output. Unlike notebook 45, its default receipt is `artifacts/joint_motion_skill_60_20_20/latest_dataset.json`; it fails early if the resolved manifest is not 60/20/20. The existing `BVR_JOINT_ABSOLUTE_BEARING_TRANSITION_FORECAST_DATA` directory override remains available for deliberate runs, subject to the same split check. Its experiment outputs use a separate 60/20/20 artifact root so they cannot overwrite notebook-45 run receipts.
 
 Some rare skills have very few independent training flights despite many overlapping windows. Approximate physical-flight counts observed during analysis included:
 
