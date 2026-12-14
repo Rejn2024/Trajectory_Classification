@@ -443,3 +443,36 @@ The skill-only corpus currently supplies about 2 seconds of causal history. Some
 - `3a78318`: executed notebook-45 results used in this handover.
 
 This handover records the state at the reference commit above. Future changes should append a dated update or replace the reference commit and results tables so that the document remains an accurate entry point.
+
+## Destination-focused transition corpus and fine-tuning (2026-12-14)
+
+Notebook 52, `52_generate_destination_transition_window_corpus.ipynb`, generates new
+randomised one-versus-one flights from the notebook-32 pilot population. Its default hard
+bounds are 20,000 attempted physical flights and 12 wall-clock hours; both are exposed in
+one configuration cell and through environment variables, but the collector rejects values
+above those hard ceilings. Flights may run for at most 300 simulated seconds. A five-minute
+reserve is retained for final compaction and manifest writing.
+
+The collector does not persist complete observations or tracks. Each worker retains a
+20-frame ring buffer and at most five seconds of unresolved candidate origins. A candidate
+survives only when the exact destination skill at +1 s, +2 s, or +5 s differs from the
+target's skill at the origin, matching the existing endpoint-transition definition. Accepted
+windows are converted immediately to the notebook-51 absolute-bearing/log-range/log-speed/
+linear-altitude feature contract, written as per-flight shards, then streamed into compact
+mmap-friendly arrays. The temporary shards are removed after successful finalisation.
+
+Notebook 53, `53_finetune_destination_expert_transition_corpus.ipynb`, starts from the
+selected notebook-51 checkpoint. It adds a destination-only causal temporal adapter while
+retaining notebook 51's gate-specific adapter. The graph encoder, shared TCN, current-skill
+branch, gate branch, intent branch, and horizon embeddings are frozen. The destination
+adapter, destination-specific horizon fusion, and destination family/direction heads are
+trainable. A zero-initialised residual projection and copied horizon fusion make epoch zero
+function-preserving, so checkpoint selection can retain the original notebook-51 behaviour.
+
+Fine-tuning has a targeted-only warm-up followed by mixed targeted/natural-transition
+minibatches. Only changed endpoints contribute to the destination loss. Class and
+handedness weights remain those fitted on the natural training data. L2-SP constrains the
+trainable parameters toward their notebook-51 initial values. Selection uses natural
+validation transition macro-F1 plus rare-skill macro-F1; only the final evaluation opens the
+natural test split. Important draw ratios, horizon weights, stage lengths, adapter dimensions,
+regularisation, and selection weights are exposed in the notebook configuration cell.
