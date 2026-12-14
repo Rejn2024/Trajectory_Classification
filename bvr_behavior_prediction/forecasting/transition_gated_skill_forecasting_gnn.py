@@ -43,11 +43,21 @@ from .joint_forecasting_gnn import (
     transition_weight_table,
 )
 
-
 MODEL_CONTRACT = (
     "skill-only-transition-gated-moe-hgt-v2-absolute-bearing-log-range-speed-altitude-v1"
 )
 ARCHITECTURE = "hgt_v2_absolute_bearing_skill_transition_gated_horizon_conditioned_moe"
+GATE_ADAPTER_MODEL_CONTRACT = (
+    "skill-only-transition-gated-moe-gate-adapter-hgt-v2-absolute-bearing-"
+    "log-range-speed-altitude-v1"
+)
+GATE_ADAPTER_ARCHITECTURE = (
+    "hgt_v2_absolute_bearing_skill_transition_gated_horizon_conditioned_moe_gate_adapter"
+)
+_MODEL_CONTRACTS = {
+    ARCHITECTURE: MODEL_CONTRACT,
+    GATE_ADAPTER_ARCHITECTURE: GATE_ADAPTER_MODEL_CONTRACT,
+}
 
 
 def default_training_config():
@@ -68,9 +78,37 @@ def default_training_config():
     return config
 
 
+def gate_adapter_training_config():
+    """Return notebook-51 defaults for the controlled gate-adapter ablation."""
+    config = default_training_config()
+    config.update(
+        {
+            "architecture": GATE_ADAPTER_ARCHITECTURE,
+            "gate_adapter_width": 64,
+            "gate_adapter_dilation": 8,
+        }
+    )
+    return config
+
+
 def model_configuration(config):
     """Return architecture fields required to reconstruct a checkpoint."""
-    return baseline.model_configuration(config)
+    result = baseline.model_configuration(config)
+    if config.get("architecture") == GATE_ADAPTER_ARCHITECTURE:
+        result.update(
+            {
+                "gate_adapter_width": config["gate_adapter_width"],
+                "gate_adapter_dilation": config["gate_adapter_dilation"],
+            }
+        )
+    return result
+
+
+def _model_contract(config):
+    try:
+        return _MODEL_CONTRACTS[config["architecture"]]
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"Unknown transition-gated architecture: {config.get('architecture')}") from error
 
 
 def transition_gated_skill_log_probs(
@@ -259,14 +297,145 @@ class HorizonConditionedTransitionGatedSkillMoE(
         }
 
 
+class GateAdapterHorizonConditionedTransitionGatedSkillMoE(
+    HorizonConditionedTransitionGatedSkillMoE
+):
+    """Notebook-50 model plus a small gate-only causal temporal adapter.
+
+    The graph encoder and 128-channel four-block TCN remain shared.  Only the
+    transition gate receives the adapter output; current-skill, destination and
+    intent predictions retain the notebook-50 path exactly.
+    """
+
+    def __init__(
+        self,
+        *,
+        gate_adapter_width=64,
+        gate_adapter_dilation=8,
+        width=128,
+        tcn_kernel_size=3,
+        skill_dropout=0.35,
+        **options,
+    ):
+        if (
+            isinstance(gate_adapter_width, bool)
+            or not isinstance(gate_adapter_width, int)
+            or gate_adapter_width < 1
+        ):
+            raise ValueError("gate_adapter_width must be a positive integer")
+        if (
+            isinstance(gate_adapter_dilation, bool)
+            or not isinstance(gate_adapter_dilation, int)
+            or gate_adapter_dilation < 1
+        ):
+            raise ValueError("gate_adapter_dilation must be a positive integer")
+        super().__init__(
+            width=width,
+            tcn_kernel_size=tcn_kernel_size,
+            skill_dropout=skill_dropout,
+            **options,
+        )
+        self.gate_adapter_input = nn.Sequential(
+            nn.Linear(width, gate_adapter_width), nn.GELU()
+        )
+        self.gate_adapter_temporal = _history_tcn(
+            gate_adapter_width,
+            tcn_kernel_size,
+            (gate_adapter_dilation,),
+            skill_dropout,
+        )
+        self.gate_adapter_output = nn.Linear(gate_adapter_width, width)
+        self.gate_adapter_norm = nn.LayerNorm(width)
+        self.gate_horizon_fusion = nn.Sequential(
+            nn.Linear(2 * width, width),
+            nn.GELU(),
+            nn.Dropout(skill_dropout),
+            nn.LayerNorm(width),
+        )
+        self.gate_adapter_width = gate_adapter_width
+        self.gate_adapter_dilation = gate_adapter_dilation
+
+    def forward(self, windows):
+        frames = self.encode_frames(windows)
+        shared_frames = self.shared_temporal(frames)
+        shared = self.shared_norm(shared_frames[:, -1])
+
+        current_family_logits = self.current_family_head(shared)
+        current_direction_logits = self.current_direction_head(shared).reshape(
+            -1, self.num_pairs, 2
+        )
+        current_skill_log_probs = self.compose_skill_log_probabilities(
+            current_family_logits[:, None], current_direction_logits[:, None]
+        ).squeeze(1)
+
+        batch_size = shared.shape[0]
+        horizon = self.horizon_embedding.weight[None].expand(batch_size, -1, -1)
+        repeated = shared[:, None, :].expand(-1, len(HORIZONS), -1)
+        conditioned = self.horizon_fusion(torch.cat((repeated, horizon), -1))
+        destination_family_logits = self.destination_family_head(conditioned)
+        destination_direction_logits = self.destination_direction_head(conditioned).reshape(
+            batch_size, len(HORIZONS), self.num_pairs, 2
+        )
+        raw_destination_log_probs = self.compose_skill_log_probabilities(
+            destination_family_logits, destination_direction_logits
+        )
+
+        current_probability = current_skill_log_probs.detach().exp()[:, None]
+        exclusion = (1 - current_probability).clamp_min(1e-6).log()
+        destination_skill_log_probs = raw_destination_log_probs + exclusion
+        destination_skill_log_probs = destination_skill_log_probs - (
+            destination_skill_log_probs.logsumexp(-1, keepdim=True)
+        )
+
+        gate_features = self.gate_adapter_input(shared_frames)
+        gate_delta = self.gate_adapter_output(
+            self.gate_adapter_temporal(gate_features)[:, -1]
+        )
+        gate_shared = self.gate_adapter_norm(shared + gate_delta)
+        gate_repeated = gate_shared[:, None, :].expand(-1, len(HORIZONS), -1)
+        gate_conditioned = self.gate_horizon_fusion(
+            torch.cat((gate_repeated, horizon), -1)
+        )
+        transition_logits = self.transition_gate(gate_conditioned).squeeze(-1)
+        skill_log_probs = transition_gated_skill_log_probs(
+            current_skill_log_probs,
+            destination_skill_log_probs,
+            transition_logits,
+        )
+
+        family_logits, direction_logits = self._leaf_to_hierarchy(skill_log_probs)
+        destination_family_logits, destination_direction_logits = self._leaf_to_hierarchy(
+            destination_skill_log_probs
+        )
+        return {
+            "skill_log_probs": skill_log_probs,
+            "family_logits": family_logits,
+            "direction_logits": direction_logits,
+            "intent_logits": self.intent_head(conditioned),
+            "transition_logits": transition_logits,
+            "current_skill_log_probs": current_skill_log_probs,
+            "current_family_logits": current_family_logits,
+            "current_direction_logits": current_direction_logits,
+            "destination_skill_log_probs": destination_skill_log_probs,
+            "destination_family_logits": destination_family_logits,
+            "destination_direction_logits": destination_direction_logits,
+        }
+
+
 def make_model(config, data):
-    if config.get("architecture") != ARCHITECTURE:
-        raise ValueError(f"Expected architecture {ARCHITECTURE}")
+    architecture = config.get("architecture")
+    if architecture not in _MODEL_CONTRACTS:
+        raise ValueError(f"Unknown transition-gated architecture: {architecture}")
     if not isinstance(data, AbsoluteBearingTransitionForecastData):
         raise TypeError("Transition-gated architecture requires notebook-41 prepared data")
     if data.manifest.get("data_contract") != DATA_CONTRACT:
         raise ValueError("Transition-gated architecture requires notebook-41 prepared data")
-    return HorizonConditionedTransitionGatedSkillMoE(
+    model_class = (
+        GateAdapterHorizonConditionedTransitionGatedSkillMoE
+        if architecture == GATE_ADAPTER_ARCHITECTURE
+        else HorizonConditionedTransitionGatedSkillMoE
+    )
+    return model_class(
         **model_configuration(config),
         num_classes=len(data.classes),
         num_intents=len(data.intent_classes),
@@ -399,9 +568,16 @@ def skill_data_loss(
 
 
 def _validate_config(config):
+    if config.get("architecture") not in _MODEL_CONTRACTS:
+        raise ValueError(f"Unknown transition-gated architecture: {config.get('architecture')}")
     check = dict(config)
     check["architecture"] = baseline.ARCHITECTURE
     baseline._validate_config(check)
+    if config["architecture"] == GATE_ADAPTER_ARCHITECTURE:
+        for name in ("gate_adapter_width", "gate_adapter_dilation"):
+            value = config[name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
     for name in (
         "current_skill_loss_weight",
         "destination_skill_loss_weight",
@@ -465,7 +641,7 @@ def _checkpoint_payload(
     transition_weight_state,
 ):
     return {
-        "model_contract": MODEL_CONTRACT,
+        "model_contract": _model_contract(config),
         "model_state": model.state_dict(),
         "model_config": model_configuration(config),
         "optimizer_state": optimizer.state_dict(),
@@ -503,7 +679,13 @@ def train_model(
     """Fit the gated model and select a balanced validation checkpoint."""
     if not isinstance(data, AbsoluteBearingTransitionForecastData):
         raise TypeError("Transition-gated training requires notebook-41 prepared data")
-    config = {**default_training_config(), **(config or {})}
+    supplied = config or {}
+    defaults = (
+        gate_adapter_training_config()
+        if supplied.get("architecture") == GATE_ADAPTER_ARCHITECTURE
+        else default_training_config()
+    )
+    config = {**defaults, **supplied}
     config["tcn_dilations"] = list(config["tcn_dilations"])
     _validate_config(config)
     output = Path(output).expanduser().resolve()
@@ -544,8 +726,8 @@ def train_model(
     baseline_source = source_path.with_name("skill_only_forecasting_gnn.py")
     joint_source = source_path.with_name("joint_forecasting_gnn.py")
     run = {
-        "model_contract": MODEL_CONTRACT,
-        "architecture": ARCHITECTURE,
+        "model_contract": _model_contract(config),
+        "architecture": config["architecture"],
         "model": model_configuration(config),
         "edge_geometry": {
             "coordinate_system": model.EDGE_COORDINATE_SYSTEM,
@@ -597,6 +779,16 @@ def train_model(
             "changed_branch": "horizon-conditioned changed-skill destination expert",
             "gate": "horizon-conditioned sigmoid transition probability",
             "composition": "(1-q_h) * p_current + q_h * p_destination_h",
+            "gate_temporal_adapter": (
+                {
+                    "width": config["gate_adapter_width"],
+                    "dilation": config["gate_adapter_dilation"],
+                    "residual_source": "last shared-TCN state",
+                    "horizon_fusion": "gate-specific",
+                }
+                if config["architecture"] == GATE_ADAPTER_ARCHITECTURE
+                else None
+            ),
         },
         "training_objective": (
             "transition-weighted final-mixture hierarchical skill loss + "
@@ -901,15 +1093,17 @@ def load_selected_model(data, run, device="cpu"):
     run = Path(run).expanduser().resolve()
     device = torch.device(device)
     metadata = read_json(run / "run.json")
+    architecture = metadata.get("architecture")
+    expected_contract = _MODEL_CONTRACTS.get(architecture)
     if (
-        metadata.get("model_contract") != MODEL_CONTRACT
-        or metadata.get("architecture") != ARCHITECTURE
+        expected_contract is None
+        or metadata.get("model_contract") != expected_contract
         or metadata.get("data_manifest_sha256") != sha256(data.directory / "manifest.json")
     ):
         raise ValueError("Run contract or prepared dataset differs")
     checkpoint = torch.load(run / "best.pt", map_location=device, weights_only=False)
     if (
-        checkpoint.get("model_contract") != MODEL_CONTRACT
+        checkpoint.get("model_contract") != expected_contract
         or checkpoint.get("feature_names") != data.manifest["features"]
         or checkpoint.get("skill_hierarchy") != data.manifest["skill_hierarchy"]
         or checkpoint.get("intent_supervision") != data.manifest["intent_supervision"]
@@ -927,9 +1121,11 @@ def final_evaluation(data, run, device="cpu", batch_size=256, overwrite=False):
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     metadata = read_json(run / "run.json")
+    architecture = metadata.get("architecture")
+    expected_contract = _MODEL_CONTRACTS.get(architecture)
     if (
-        metadata.get("model_contract") != MODEL_CONTRACT
-        or metadata.get("architecture") != ARCHITECTURE
+        expected_contract is None
+        or metadata.get("model_contract") != expected_contract
         or metadata.get("data_manifest_sha256") != sha256(data.directory / "manifest.json")
     ):
         raise ValueError("Run contract or prepared dataset differs")

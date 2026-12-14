@@ -10,7 +10,7 @@ Reference baseline for the notebook-45 results below: `3a78318`
 
 This document summarises the forecasting work developed through this conversation so that a future chat can recover the technical context without replaying the full discussion. The work began with a joint position/trajectory and hierarchical skill forecaster, progressed through alternative coordinate systems and transition-aware sampling, and most recently focused on regularised, skill-only transition forecasting.
 
-The central model family combines a typed graph encoder with causal temporal convolutional networks (TCNs) and separate forecast horizons at approximately +1 s, +2 s, and +5 s. The latest training entry point is notebook 50, which applies notebook 45's horizon-conditioned, transition-gated mixture-of-experts (MoE) skill forecaster to notebook 49's natural-plus-rare, train-only-augmented dataset.
+The central model family combines a typed graph encoder with causal temporal convolutional networks (TCNs) and separate forecast horizons at approximately +1 s, +2 s, and +5 s. Notebook 50 applies notebook 45's horizon-conditioned, transition-gated mixture-of-experts (MoE) skill forecaster to notebook 49's natural-plus-rare, train-only-augmented dataset. Notebook 51 is the latest controlled architecture experiment and adds a small gate-specific temporal adapter.
 
 ## Notebook lineage
 
@@ -35,6 +35,7 @@ The central model family combines a typed graph encoder with causal temporal con
 | `48_train_60_20_20_horizon_conditioned_transition_gated_skill_moe.ipynb` | Train notebook 45's MoE on notebook 47 data | Resolves notebook 47's latest receipt by default, verifies the receipt digest and 60/20/20 manifest split, and otherwise preserves notebook 45's architecture, losses, sampling controls, and validation-based checkpoint selection. |
 | `49_prepare_combined_60_20_20_absolute_bearing_transition_forecasting.ipynb` | Combine natural and rare-selected corpora safely | Freezes the natural 60/20/20 grouped assignment, adds every notebook-46 flight to training only, refits training-only scaling and transition priority metadata, and preserves natural-only validation and sealed test partitions. |
 | `50_train_combined_60_20_20_horizon_conditioned_transition_gated_skill_moe.ipynb` | Train the MoE on notebook 49 data | Mirrors notebook 48 while resolving notebook 49's receipt and enforcing its notebook-46 train-only provenance and natural-only held-out contract. |
+| `51_train_combined_60_20_20_transition_gated_skill_moe_gate_adapter.ipynb` | Gate-adapter ablation of notebook 50 | Retains notebook 50's graph encoder and shared TCN, then adds a configurable 64-channel, dilation-8 residual causal adapter and separate horizon fusion used only by the transition gate. Current-skill, destination and intent paths remain unchanged. |
 
 ## Data representation
 
@@ -96,6 +97,8 @@ Notebook 47 generalises the grouped splitter while preserving notebook 33's hist
 Notebook 48 is the training entry point for notebook 47's output. Unlike notebook 45, its default receipt is `artifacts/joint_motion_skill_60_20_20/latest_dataset.json`; it fails early if the resolved manifest is not 60/20/20. The existing `BVR_JOINT_ABSOLUTE_BEARING_TRANSITION_FORECAST_DATA` directory override remains available for deliberate runs, subject to the same split check. Its experiment outputs use a separate 60/20/20 artifact root so they cannot overwrite notebook-45 run receipts.
 
 Notebooks 49 and 50 provide the combined-corpus experiment. Notebook 49 first prepares the natural corpus exactly as notebook 47, then namespaces and appends notebook 46's selected flights to training only. It recomputes feature and motion-target scaling over retained histories from the combined training data and refits transition rarity/priority metadata there; natural validation and test samples are unchanged. The manifest records both source hashes and per-sample provenance, allowing transition targets to be recovered from the appropriate source decision stream. Notebook 50 rejects any dataset that lacks the notebook-46 `required_skill_presence`/`train only` contract or contains supplemental flights in validation or test.
+
+Notebook 51 isolates temporal specialisation for the weakest component observed in notebook 50: the transition gate. The common 128-channel TCN remains the trunk for every output. A gate-only 128→64 projection, one two-convolution causal residual block, and 64→128 residual projection feed a gate-specific horizon-fusion layer. Defaults use dilation 8 and add only a small fraction of the capacity that three independent full TCNs would require. The adapter is configured by `BVR_SKILL_MOE_GATE_ADAPTER_WIDTH` and `BVR_SKILL_MOE_GATE_ADAPTER_DILATION`.
 
 Some rare skills have very few independent training flights despite many overlapping windows. Approximate physical-flight counts observed during analysis included:
 

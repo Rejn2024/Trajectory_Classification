@@ -779,6 +779,57 @@ def test_transition_gated_model_has_no_trainable_persistent_expert(absolute_tran
     assert model.shared_temporal.blocks[0].convolutions[0].weight.grad.abs().sum() > 0
 
 
+def test_gate_adapter_specialises_only_the_transition_path(absolute_transition_data):
+    base_config = gated.default_training_config()
+    base_config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        graph_dropout=0.0,
+        skill_dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        batch_size=8,
+        evaluation_batch_size=32,
+        precision="fp32",
+        evaluation_precision="fp32",
+        fused_adamw=False,
+        cpu_threads=1,
+    )
+    adapter_config = {
+        **base_config,
+        "architecture": gated.GATE_ADAPTER_ARCHITECTURE,
+        "gate_adapter_width": 4,
+        "gate_adapter_dilation": 8,
+    }
+    gated._validate_config(adapter_config)
+    baseline_model = gated.make_model(base_config, absolute_transition_data)
+    model = gated.make_model(adapter_config, absolute_transition_data)
+    assert isinstance(model, gated.GateAdapterHorizonConditionedTransitionGatedSkillMoE)
+    assert model.gate_adapter_width == 4
+    assert model.gate_adapter_dilation == 8
+    assert model.gate_adapter_temporal.receptive_field >= joint.HISTORY_STEPS
+    assert sum(parameter.numel() for parameter in model.parameters()) > sum(
+        parameter.numel() for parameter in baseline_model.parameters()
+    )
+
+    ids = absolute_transition_data.indices["train"][:8]
+    batch = gated.skill_batch(absolute_transition_data, ids)
+    outputs = model(batch["inputs"])
+    assert outputs["transition_logits"].shape == (len(ids), len(joint.HORIZONS))
+    assert outputs["destination_skill_log_probs"].shape == (
+        len(ids),
+        len(joint.HORIZONS),
+        len(absolute_transition_data.classes),
+    )
+    outputs["transition_logits"].sum().backward()
+    assert (
+        model.gate_adapter_temporal.blocks[0].convolutions[0].weight.grad.abs().sum()
+        > 0
+    )
+    assert model.destination_family_head[-1].weight.grad is None
+
+
 def test_skill_only_notebook_is_clean_and_explicit():
     _assert_clean_notebook(
         ROOT / "notebooks/43_train_regularised_skill_only_absolute_bearing_three_tcns.ipynb",
@@ -903,6 +954,32 @@ def test_combined_60_20_20_transition_gated_moe_notebook_is_clean_and_explicit()
     )
 
 
+def test_gate_adapter_transition_gated_moe_notebook_is_clean_and_explicit():
+    _assert_clean_notebook(
+        ROOT
+        / "notebooks/51_train_combined_60_20_20_transition_gated_skill_moe_gate_adapter.ipynb",
+        [
+            "GATE_ADAPTER_ARCHITECTURE as ARCHITECTURE",
+            "GATE_ADAPTER_MODEL_CONTRACT as MODEL_CONTRACT",
+            "gate_adapter_training_config",
+            "BVR_SKILL_MOE_GATE_ADAPTER_WIDTH",
+            "BVR_SKILL_MOE_GATE_ADAPTER_DILATION",
+            '"gate_adapter_width": GATE_ADAPTER_WIDTH',
+            '"gate_adapter_dilation": GATE_ADAPTER_DILATION',
+            '"gate_adapter_tcns": 1',
+            "preview.gate_adapter_temporal.receptive_field",
+            "progress_callback=epoch_output",
+        ],
+        [
+            "controlled architectural ablation of notebook 50",
+            "used only by the transition gate",
+            "Conv1d(64, 64, kernel_size=3, dilation=8)",
+            "No adapter output enters the current-skill, destination, or intent heads",
+            "test split remains unopened",
+        ],
+    )
+
+
 def test_skill_only_training_selects_on_validation(absolute_transition_data, tmp_path):
     config = skill_only.default_training_config()
     config.update(
@@ -952,3 +1029,49 @@ def test_skill_only_training_selects_on_validation(absolute_transition_data, tmp
             3,
             len(absolute_transition_data.classes),
         )
+
+
+def test_gate_adapter_training_writes_and_reloads_its_contract(
+    absolute_transition_data, tmp_path
+):
+    config = gated.gate_adapter_training_config()
+    config.update(
+        width=12,
+        graph_width=8,
+        graph_layers=1,
+        graph_heads=2,
+        graph_dropout=0.0,
+        skill_dropout=0.0,
+        tcn_dilations=[1, 2, 4],
+        gate_adapter_width=4,
+        gate_adapter_dilation=8,
+        epochs=1,
+        batch_size=8,
+        evaluation_batch_size=32,
+        evaluation_interval=1,
+        precision="fp32",
+        evaluation_precision="fp32",
+        fused_adamw=False,
+        cpu_threads=1,
+        early_stopping_min_epochs=1,
+        early_stopping_patience=1,
+    )
+    run = tmp_path / "gate-adapter-run"
+    history = gated.train_model(
+        absolute_transition_data,
+        run,
+        config,
+        device="cpu",
+    )
+    assert np.isfinite(history.validation_selection_score).all()
+    metadata = joint.read_json(run / "run.json")
+    assert metadata["architecture"] == gated.GATE_ADAPTER_ARCHITECTURE
+    assert metadata["model_contract"] == gated.GATE_ADAPTER_MODEL_CONTRACT
+    assert metadata["model"]["gate_adapter_width"] == 4
+    assert metadata["model"]["gate_adapter_dilation"] == 8
+    assert metadata["mixture"]["gate_temporal_adapter"]["horizon_fusion"] == "gate-specific"
+    restored, checkpoint = gated.load_selected_model(
+        absolute_transition_data, run, device="cpu"
+    )
+    assert isinstance(restored, gated.GateAdapterHorizonConditionedTransitionGatedSkillMoE)
+    assert checkpoint["model_contract"] == gated.GATE_ADAPTER_MODEL_CONTRACT
