@@ -192,6 +192,8 @@ def test_joint_adapter_notebook_uses_mild_bce_and_guarded_natural_validation():
     assert "overall_nll_max_increase" in source
     assert "calibrate_gate" in source
     assert "Validation must remain natural-distribution only" in source
+    assert "importlib.reload(joint_adapter_finetuning)" in source
+    assert "validate_categorical_batch_dtypes" in source
 
 
 def test_joint_adapter_promotes_compact_categorical_targets_before_torch_indexing():
@@ -203,3 +205,7 @@ def test_joint_adapter_promotes_compact_categorical_targets_before_torch_indexin
     )[0]
     assert "np.asarray(data.skill_targets[ids], dtype=np.int64)" in batch_source
     assert "np.asarray(data.transition_targets[ids], dtype=np.int64)" in batch_source
+    calibration_source = source.split("def calibrate_gate(", 1)[1].split(
+        "\ndef load_finetuned_model", 1
+    )[0]
+    assert "np.asarray(natural_data.transition_targets[ids], dtype=np.int64)" in calibration_source

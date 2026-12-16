@@ -340,6 +340,22 @@ def _batch(data, ids, device):
     }
 
 
+def validate_categorical_batch_dtypes(datasets):
+    """Materialise one row from every training source and enforce index-safe dtypes."""
+    result = {}
+    for name, data in datasets.items():
+        training_ids = np.asarray(data.indices["train"], dtype=np.int64)
+        if not len(training_ids):
+            raise ValueError(f"{name} has no training samples")
+        batch = _batch(data, training_ids[:1], "cpu")
+        result[name] = {
+            target: str(batch[target].dtype) for target in ("skill_targets", "transition_targets")
+        }
+        if any(batch[target].dtype != torch.int64 for target in result[name]):
+            raise TypeError(f"{name} categorical targets were not promoted to torch.int64")
+    return result
+
+
 def _equal_horizon(values, valid, horizon_weights):
     counts = valid.sum(0)
     weights = values.new_tensor(horizon_weights) * (counts > 0)
@@ -810,7 +826,9 @@ def calibrate_gate(natural_data, run, device="cpu"):
             inputs = torch.from_numpy(natural_data.history(batch_ids).astype(np.float32)).to(device)
             logits.append(model(inputs)["raw_transition_logits"].float().cpu())
     raw = torch.cat(logits).to(device)
-    targets = torch.from_numpy(natural_data.transition_targets[ids]).to(device)
+    targets = torch.from_numpy(np.asarray(natural_data.transition_targets[ids], dtype=np.int64)).to(
+        device
+    )
     log_temperature = torch.zeros(len(HORIZONS), device=device, requires_grad=True)
     bias = torch.zeros(len(HORIZONS), device=device, requires_grad=True)
     optimizer = torch.optim.LBFGS(
