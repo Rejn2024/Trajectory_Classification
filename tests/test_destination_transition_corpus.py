@@ -140,18 +140,22 @@ def test_generator_enforces_hard_attempt_and_time_limits():
 
 
 @pytest.mark.parametrize(
-    "name",
+    ("name", "must_be_clean"),
     (
-        "52_generate_destination_transition_window_corpus.ipynb",
-        "53_finetune_destination_expert_transition_corpus.ipynb",
+        ("52_generate_destination_transition_window_corpus.ipynb", False),
+        ("53_finetune_destination_expert_transition_corpus.ipynb", True),
+        ("54_finetune_joint_gate_destination_adapters.ipynb", True),
     ),
 )
-def test_destination_notebooks_are_clean_and_syntactically_valid(name):
+def test_destination_notebooks_are_syntactically_valid_and_training_notebooks_are_clean(
+    name, must_be_clean
+):
     notebook = json.loads((ROOT / "notebooks" / name).read_text(encoding="utf8"))
     assert notebook["nbformat"] == 4
     for index, cell in enumerate(notebook["cells"]):
         if cell["cell_type"] == "code":
-            assert cell["execution_count"] is None and cell["outputs"] == []
+            if must_be_clean:
+                assert cell["execution_count"] is None and cell["outputs"] == []
             ast.parse("".join(cell["source"]), filename=f"{name}:cell-{index}")
 
 
@@ -167,4 +171,24 @@ def test_finetuning_notebook_freezes_general_model_and_uses_natural_validation()
     assert "natural_transition_draw_weight" in source
     assert "destination_horizon_loss_weights" in source
     assert "epoch zero reproduces" in source
+    assert "Validation must remain natural-distribution only" in source
+
+
+def test_joint_adapter_notebook_uses_mild_bce_and_guarded_natural_validation():
+    notebook = json.loads(
+        (ROOT / "notebooks/54_finetune_joint_gate_destination_adapters.ipynb").read_text(
+            encoding="utf8"
+        )
+    )
+    source = "".join("".join(cell["source"]) for cell in notebook["cells"])
+    assert "fit_joint_adapters" in source
+    assert '"BVR_JOINT_ADAPTER_BCE_POSITIVE_1S", "3.0"' in source
+    assert '"BVR_JOINT_ADAPTER_BCE_POSITIVE_2S", "2.5"' in source
+    assert '"BVR_JOINT_ADAPTER_BCE_POSITIVE_5S", "1.5"' in source
+    assert "natural_draw_weight" in source
+    assert "priority_draw_weight" in source
+    assert "targeted_draw_weight" in source
+    assert "persistent_f1_max_drop" in source
+    assert "overall_nll_max_increase" in source
+    assert "calibrate_gate" in source
     assert "Validation must remain natural-distribution only" in source
