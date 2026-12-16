@@ -328,8 +328,15 @@ def _batch(data, ids, device):
     ids = np.asarray(ids, dtype=np.int64)
     return {
         "inputs": torch.from_numpy(data.history(ids).astype(np.float32)).to(device),
-        "skill_targets": torch.from_numpy(data.skill_targets[ids]).to(device),
-        "transition_targets": torch.from_numpy(data.transition_targets[ids]).to(device),
+        # Notebook 52 stores categorical targets compactly as int16/int8.  PyTorch
+        # advanced indexing requires int64, so promote labels at materialisation
+        # rather than expanding the on-disk transition corpus.
+        "skill_targets": torch.from_numpy(np.asarray(data.skill_targets[ids], dtype=np.int64)).to(
+            device
+        ),
+        "transition_targets": torch.from_numpy(
+            np.asarray(data.transition_targets[ids], dtype=np.int64)
+        ).to(device),
     }
 
 
